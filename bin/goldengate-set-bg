@@ -1,0 +1,56 @@
+#!/usr/bin/env bash
+set -uo pipefail
+
+CONF="$HOME/.config/goldengate/settings.conf"
+STATE_DIR="$HOME/.local/state/hyprland-ggate"
+BG_PID_FILE="$STATE_DIR/bg.pid"
+FILE="${1:-}"
+
+if [ "$FILE" = "--pick" ]; then
+    FILE=$(zenity --file-selection \
+        --title="Select Background (Image or Video)" \
+        --file-filter="Images & Videos | *.png *.jpg *.jpeg *.webp *.bmp *.mp4 *.webm *.mov *.mkv *.m4v" \
+        --file-filter="All Files | *" 2>/dev/null || true)
+    [ -n "$FILE" ] || exit 0
+fi
+
+[ -f "$FILE" ] || exit 1
+
+mkdir -p "$(dirname "$CONF")" "$STATE_DIR"
+if [ -f "$CONF" ] && grep -q '^wallpaperPath=' "$CONF"; then
+    grep -v '^wallpaperPath=' "$CONF" > "$CONF.tmp"
+    printf 'wallpaperPath=%s\n' "$FILE" >> "$CONF.tmp"
+    mv -f "$CONF.tmp" "$CONF"
+else
+    printf 'wallpaperPath=%s\n' "$FILE" >> "$CONF"
+fi
+
+OLD_PID=""
+[ -f "$BG_PID_FILE" ] && OLD_PID=$(cat "$BG_PID_FILE" 2>/dev/null || true)
+
+EXT="${FILE##*.}"
+EXT_LOW=$(printf '%s' "$EXT" | tr '[:upper:]' '[:lower:]')
+NEW_PID=""
+
+case "$EXT_LOW" in
+    mp4|webm|mov|mkv|avi|m4v)
+        if command -v mpvpaper >/dev/null 2>&1; then
+            mpvpaper -p -f -o "no-audio loop panscan=1.0 hwdec=auto" '*' "$FILE" >/dev/null 2>&1 &
+            NEW_PID=$!
+            sleep 0.35
+        fi
+        ;;
+    *)
+        if command -v swaybg >/dev/null 2>&1; then
+            setsid -f swaybg -i "$FILE" -m fill >/dev/null 2>&1 &
+            NEW_PID=$!
+            sleep 0.25
+        fi
+        ;;
+esac
+
+[ -n "$NEW_PID" ] && printf '%s\n' "$NEW_PID" > "$BG_PID_FILE"
+[ -n "$OLD_PID" ] && [ "$OLD_PID" != "$NEW_PID" ] && kill "$OLD_PID" 2>/dev/null || true
+
+hyprctl dispatch goldengate:reload_config >/dev/null 2>&1 || \
+    hyprctl dispatch 'function() if hl.plugin.goldengate then hl.plugin.goldengate.reload_config() end end' >/dev/null 2>&1 || true

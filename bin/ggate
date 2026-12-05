@@ -1,0 +1,148 @@
+#!/usr/bin/env bash
+# ggate — manage hyprland-ggate (Golden Gate 27 Liquid Glass shell for Hyprland)
+set -uo pipefail
+
+PLUGIN_DIR="$HOME/.local/lib/hyprland-ggate"
+BUILD_SO="$PLUGIN_DIR/libgoldengate.so"
+STATE_DIR="$HOME/.local/state/hyprland-ggate"
+STATE_FILE="$STATE_DIR/loaded-plugin"
+BG_PID_FILE="$STATE_DIR/bg.pid"
+WALLPAPER="$HOME/.local/share/hyprland-ggate/wallpapers/MacGoldenGate-Dusk.png"
+HYPR_DIR="$HOME/.config/hypr"
+MARKER="-- HYPRLAND-GGATE"
+CONF_MARKER="# HYPRLAND-GGATE"
+
+info() { printf '  \033[36m•\033[0m %s\n' "$*"; }
+die()  { printf '  \033[31m✗ %s\033[0m\n' "$*" >&2; exit 1; }
+
+detect_hypr_main() {
+    if [ -f "$HYPR_DIR/hyprland.lua" ]; then
+        printf '%s\n' "$HYPR_DIR/hyprland.lua"
+    elif [ -f "$HYPR_DIR/hyprland.conf" ]; then
+        printf '%s\n' "$HYPR_DIR/hyprland.conf"
+    else
+        printf '%s\n' "$HYPR_DIR/hyprland.conf"
+    fi
+}
+
+stop_bg() {
+    if [ -f "$BG_PID_FILE" ]; then
+        local pid
+        pid=$(cat "$BG_PID_FILE" 2>/dev/null || true)
+        [ -n "$pid" ] && kill "$pid" 2>/dev/null || true
+        rm -f "$BG_PID_FILE"
+    fi
+}
+
+unload_plugin() {
+    if ! hyprctl plugin list 2>/dev/null | grep -q "goldengate"; then
+        return 0
+    fi
+    if [ -f "$STATE_FILE" ]; then
+        local cur
+        cur=$(cat "$STATE_FILE")
+        [ -n "$cur" ] && hyprctl plugin unload "$cur" >/dev/null 2>&1 || true
+    fi
+    for p in "$PLUGIN_DIR"/goldengate-*.so; do
+        [ -e "$p" ] && hyprctl plugin unload "$p" >/dev/null 2>&1 || true
+    done
+    if hyprctl plugin list 2>/dev/null | grep -q "goldengate"; then
+        die "Failed to unload existing goldengate plugin"
+    fi
+}
+
+install_and_load() {
+    [ -f "$BUILD_SO" ] || die "Missing $BUILD_SO (run install.sh first)"
+    mkdir -p "$PLUGIN_DIR" "$STATE_DIR"
+    local sha ts dest
+    sha=$(sha256sum "$BUILD_SO" | cut -c1-8)
+    ts=$(date +%s)
+    dest="$PLUGIN_DIR/goldengate-${sha}-${ts}.so"
+    install -m 755 "$BUILD_SO" "$dest.tmp" && mv -f "$dest.tmp" "$dest"
+    printf '%s\n' "$dest" > "$STATE_FILE"
+    for p in "$PLUGIN_DIR"/goldengate-*.so; do
+        [ -e "$p" ] && [ "$p" != "$dest" ] && rm -f "$p" || true
+    done
+    hyprctl plugin load "$dest"
+}
+
+apply_wallpaper() {
+    local wp=""
+    if [ -f "$HOME/.config/goldengate/settings.conf" ]; then
+        wp=$(grep '^wallpaperPath=' "$HOME/.config/goldengate/settings.conf" 2>/dev/null | head -n1 | cut -d= -f2- || true)
+    fi
+    if [ -n "$wp" ] && [ -f "$wp" ]; then
+        "$HOME/.local/bin/goldengate-set-bg" "$wp"
+    elif [ -f "$WALLPAPER" ]; then
+        "$HOME/.local/bin/goldengate-set-bg" "$WALLPAPER"
+    fi
+}
+
+case "${1:-status}" in
+    on)
+        unload_plugin
+        local_main=$(detect_hypr_main)
+        mkdir -p "$(dirname "$local_main")" "$HOME/.config/goldengate"
+        if [ "${local_main##*.}" = "lua" ]; then
+            if ! grep -qF "$MARKER" "$local_main" 2>/dev/null; then
+                printf '\nrequire("config/hyprland-ggate") %s\n' "$MARKER" >> "$local_main"
+            fi
+        else
+            if ! grep -qF "$CONF_MARKER" "$local_main" 2>/dev/null; then
+                printf '\nsource = ~/.config/hypr/hyprland-ggate.conf %s\n' "$CONF_MARKER" >> "$local_main"
+            fi
+        fi
+        hyprctl reload >/dev/null 2>&1 || true
+        apply_wallpaper
+        touch "$HOME/.config/goldengate/autostart"
+        install_and_load
+        info "Golden Gate 27 shell active (autostart enabled)"
+        ;;
+    boot)
+        [ -f "$HOME/.config/goldengate/autostart" ] || exit 0
+        apply_wallpaper
+        install_and_load
+        ;;
+    off)
+        rm -f "$HOME/.config/goldengate/autostart"
+        unload_plugin
+        stop_bg
+        local_main=$(detect_hypr_main)
+        if [ -f "$local_main" ]; then
+            grep -vF "$MARKER" "$local_main" | grep -vF "$CONF_MARKER" > "$local_main.tmp" && mv "$local_main.tmp" "$local_main"
+        fi
+        hyprctl reload >/dev/null 2>&1 || true
+        info "Golden Gate 27 shell disabled (your original Hyprland config is intact)"
+        ;;
+    reload)
+        unload_plugin
+        install_and_load
+        info "Reloaded Golden Gate 27"
+        ;;
+    settings)
+        hyprctl dispatch goldengate:settings >/dev/null 2>&1 || \
+            hyprctl dispatch 'function() if hl.plugin.goldengate then hl.plugin.goldengate.settings() end end'
+        ;;
+    notifications)
+        hyprctl dispatch goldengate:notifications >/dev/null 2>&1 || \
+            hyprctl dispatch 'function() if hl.plugin.goldengate then hl.plugin.goldengate.notifications() end end'
+        ;;
+    widgets)
+        hyprctl dispatch goldengate:widgets >/dev/null 2>&1 || \
+            hyprctl dispatch 'function() if hl.plugin.goldengate then hl.plugin.goldengate.widgets() end end'
+        ;;
+    status)
+        if hyprctl plugin list 2>/dev/null | grep -q goldengate; then
+            info "goldengate: loaded"
+        else
+            info "goldengate: not loaded"
+        fi
+        ;;
+    uninstall)
+        exec "$HOME/.local/share/hyprland-ggate/uninstall.sh" "${@:2}"
+        ;;
+    *)
+        echo "usage: ggate {on|off|reload|settings|notifications|widgets|status|uninstall}"
+        exit 1
+        ;;
+esac
