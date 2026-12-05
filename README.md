@@ -2,18 +2,28 @@
 
 **Golden Gate 27** — a native C++ / OpenGL ES 3.0 Liquid Glass desktop shell plugin for **Hyprland**.
 
-Includes a macOS-inspired top bar, physics-animated Liquid Glass dock, expandable Control Center, Notification Center & Calendar, desktop widgets, and a full native Settings UI — with zero Quickshell/Electron overhead.
+Includes a macOS-inspired top bar, physics-animated Liquid Glass dock (with drag-to-reorder), expandable Control Center, Notification Center & Calendar, desktop widgets, dynamic per-element adaptive text/icon contrast, and a full native Settings UI — with zero Quickshell/Electron overhead.
+
+## Screenshots
+
+![Desktop](docs/screenshots/desktop.png)
+
+| Control Center | Notification Center |
+|---|---|
+| ![Control Center](docs/screenshots/control-center.png) | ![Notification Center](docs/screenshots/notifications.png) |
+
+![Settings](docs/screenshots/settings.png)
 
 ## One-Command Install
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/arta/hyprland-ggate/main/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/callmearta/hyprland-ggate/main/install.sh | bash
 ```
 
 Or from a local clone:
 
 ```bash
-git clone https://github.com/arta/hyprland-ggate.git
+git clone https://github.com/callmearta/hyprland-ggate.git
 cd hyprland-ggate
 ./install.sh
 ```
@@ -43,10 +53,14 @@ cd hyprland-ggate
 
 ## Customizing Dock Apps
 
-By default `hyprland-ggate` auto-detects installed apps on your system. To customize pinned apps, create `~/.config/goldengate/dock.conf` with one app per line:
+By default `hyprland-ggate` auto-detects installed apps on your system and persists any drag-to-reorder changes to `~/.config/goldengate/dock.conf`:
 
 ```text
 Name|IconPath|MatchClass|LaunchCommand
 Firefox|/usr/share/icons/hicolor/scalable/apps/firefox.svg|firefox|firefox
 Files|/home/user/.local/share/hyprland-ggate/icons/org.gnome.Nautilus.svg|nautilus|nautilus
 ```
+
+## Credits
+
+- **WacOS / Serpantinum**: Liquid Glass refraction fragment shader foundation (`shaders/liquid_glass.frag`), adapted and tuned for Golden Gate 27 in `gen_shader.py`.

@@ -3,7 +3,7 @@
 # Supports both local checkout (./install.sh) and remote pipe (curl ... | bash).
 set -euo pipefail
 
-REPO_URL="${GGATE_REPO_URL:-https://github.com/arta/hyprland-ggate.git}"
+REPO_URL="${GGATE_REPO_URL:-https://github.com/callmearta/hyprland-ggate.git}"
 LIB_DIR="$HOME/.local/lib/hyprland-ggate"
 SHARE_DIR="$HOME/.local/share/hyprland-ggate"
 BIN_DIR="$HOME/.local/bin"

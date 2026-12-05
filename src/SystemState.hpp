@@ -46,7 +46,8 @@ struct SSystemSnapshot {
     float ramTotalGb = 0.0f;
     std::string uptimeStr = "0m";
     std::string weatherTemp = "--°";
-    std::string weatherDesc = "Tehran";
+    std::string weatherCity = "Weather";
+    std::string weatherDesc = "";
     std::string weatherFeels = "";
 
     std::vector<SAudioDev> audioSinks;

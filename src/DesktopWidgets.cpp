@@ -44,6 +44,7 @@ void CDesktopWidgets::draw(const SShellConfig& cfg, const SSystemSnapshot& snap,
     const float calY = topY + clkH + gap;
     const float calH = 204.0f * scale;
     drawGlass(lx, calY, colW, calH, 22.f * scale);
+    float calInk = g_glassEngine.adaptiveInk("wid_cal", lx, calY, colW, calH, fbW, fbH, wTint, cfg.glassTint);
     std::time_t nowT = std::time(nullptr);
     std::tm nowTm{};
     localtime_r(&nowT, &nowTm);
@@ -58,13 +59,13 @@ void CDesktopWidgets::draw(const SShellConfig& cfg, const SSystemSnapshot& snap,
     char mBuf[32];
     std::strftime(mBuf, sizeof(mBuf), "%B %Y", &nowTm);
     SGLTex mTitle = g_texCache.getText(mBuf, "SF Pro Text Bold 10", 1, 1, 1, 0.96f, false);
-    if (mTitle.id) g_glassEngine.drawTextureQuad(mTitle.id, lx + 16.f * scale, calY + 14.f * scale, (float)mTitle.w, (float)mTitle.h, fbW, fbH, alpha);
+    if (mTitle.id) g_glassEngine.drawTextureQuad(mTitle.id, lx + 16.f * scale, calY + 14.f * scale, (float)mTitle.w, (float)mTitle.h, fbW, fbH, alpha, calInk);
 
     const char* wdays[] = {"S", "M", "T", "W", "T", "F", "S"};
     const float cellW = (colW - 24.f * scale) / 7.0f;
     for (int c = 0; c < 7; ++c) {
         SGLTex wt = g_texCache.getText(wdays[c], "SF Pro Text Bold 8", 1, 1, 1, 0.48f, false);
-        if (wt.id) g_glassEngine.drawTextureQuad(wt.id, lx + 12.f * scale + c * cellW + (cellW - wt.w) * 0.5f, calY + 38.f * scale, (float)wt.w, (float)wt.h, fbW, fbH, alpha);
+        if (wt.id) g_glassEngine.drawTextureQuad(wt.id, lx + 12.f * scale + c * cellW + (cellW - wt.w) * 0.5f, calY + 38.f * scale, (float)wt.w, (float)wt.h, fbW, fbH, alpha, calInk);
     }
     SGLTex todayCirc = g_texCache.getSolidPill(22, 22, 11.f, 0.04f, 0.52f, 1.0f, 0.95f);
     for (int d = 1; d <= daysInM; ++d) {
@@ -77,41 +78,43 @@ void CDesktopWidgets::draw(const SShellConfig& cfg, const SSystemSnapshot& snap,
             g_glassEngine.drawTextureQuad(todayCirc.id, cx + (cellW - 20.f * scale) * 0.5f, cy - 2.f * scale, 20.f * scale, 20.f * scale, fbW, fbH, alpha);
         }
         SGLTex dtTex = g_texCache.getText(std::to_string(d), isToday ? "SF Pro Text Bold 8" : "SF Pro Text 8", 1, 1, 1, isToday ? 1.0f : 0.86f, false);
-        if (dtTex.id) g_glassEngine.drawTextureQuad(dtTex.id, cx + (cellW - dtTex.w) * 0.5f, cy + (16.f * scale - dtTex.h) * 0.5f, (float)dtTex.w, (float)dtTex.h, fbW, fbH, alpha);
+        if (dtTex.id) g_glassEngine.drawTextureQuad(dtTex.id, cx + (cellW - dtTex.w) * 0.5f, cy + (16.f * scale - dtTex.h) * 0.5f, (float)dtTex.w, (float)dtTex.h, fbW, fbH, alpha, isToday ? 0.0f : calInk);
     }
 
     // 3. Right-Top: Weather Widget
     const float wH = 112.0f * scale;
     drawGlass(rx, topY, colW, wH, 22.f * scale);
-    SGLTex cityT = g_texCache.getText("Tehran", "SF Pro Text Bold 11", 1, 1, 1, 0.96f, false);
+    float wInk = g_glassEngine.adaptiveInk("wid_weather", rx, topY, colW, wH, fbW, fbH, wTint, cfg.glassTint);
+    SGLTex cityT = g_texCache.getText(snap.weatherCity, "SF Pro Text Bold 11", 1, 1, 1, 0.96f, false);
     SGLTex tempT = g_texCache.getText(snap.weatherTemp, "SF Pro Display Bold 26", 1, 1, 1, 0.98f, false);
     SGLTex descT = g_texCache.getText(snap.weatherDesc, "SF Pro Text Medium 10", 1, 1, 1, 0.80f, false);
     SGLTex feelT = snap.weatherFeels.empty() ? SGLTex{} : g_texCache.getText(snap.weatherFeels, "SF Pro Text 8", 1, 1, 1, 0.60f, false);
-    if (cityT.id) g_glassEngine.drawTextureQuad(cityT.id, rx + 18.f * scale, topY + 14.f * scale, (float)cityT.w, (float)cityT.h, fbW, fbH, alpha);
-    if (tempT.id) g_glassEngine.drawTextureQuad(tempT.id, rx + 18.f * scale, topY + 40.f * scale, (float)tempT.w, (float)tempT.h, fbW, fbH, alpha);
-    if (descT.id) g_glassEngine.drawTextureQuad(descT.id, rx + 18.f * scale, topY + 80.f * scale, (float)descT.w, (float)descT.h, fbW, fbH, alpha);
-    if (feelT.id) g_glassEngine.drawTextureQuad(feelT.id, rx + colW - feelT.w - 18.f * scale, topY + 82.f * scale, (float)feelT.w, (float)feelT.h, fbW, fbH, alpha);
+    if (cityT.id) g_glassEngine.drawTextureQuad(cityT.id, rx + 18.f * scale, topY + 14.f * scale, (float)cityT.w, (float)cityT.h, fbW, fbH, alpha, wInk);
+    if (tempT.id) g_glassEngine.drawTextureQuad(tempT.id, rx + 18.f * scale, topY + 40.f * scale, (float)tempT.w, (float)tempT.h, fbW, fbH, alpha, wInk);
+    if (descT.id) g_glassEngine.drawTextureQuad(descT.id, rx + 18.f * scale, topY + 80.f * scale, (float)descT.w, (float)descT.h, fbW, fbH, alpha, wInk);
+    if (feelT.id) g_glassEngine.drawTextureQuad(feelT.id, rx + colW - feelT.w - 18.f * scale, topY + 82.f * scale, (float)feelT.w, (float)feelT.h, fbW, fbH, alpha, wInk);
 
     // 4. Right-Middle: System Usage Widget
     const float sysY = topY + wH + gap;
     const float sysH = 122.0f * scale;
     drawGlass(rx, sysY, colW, sysH, 22.f * scale);
+    float sysInk = g_glassEngine.adaptiveInk("wid_sys", rx, sysY, colW, sysH, fbW, fbH, wTint, cfg.glassTint);
     SGLTex sysHdr = g_texCache.getText("System", "SF Pro Text Bold 11", 1, 1, 1, 0.96f, false);
-    if (sysHdr.id) g_glassEngine.drawTextureQuad(sysHdr.id, rx + 18.f * scale, sysY + 14.f * scale, (float)sysHdr.w, (float)sysHdr.h, fbW, fbH, alpha);
+    if (sysHdr.id) g_glassEngine.drawTextureQuad(sysHdr.id, rx + 18.f * scale, sysY + 14.f * scale, (float)sysHdr.w, (float)sysHdr.h, fbW, fbH, alpha, sysInk);
 
     const float barW = colW - 36.f * scale;
     SGLTex barBg = g_texCache.getSolidPill(static_cast<int>(barW), 6, 3.f, 0, 0, 0, 0.35f);
     SGLTex barFg = g_texCache.getSolidPill(64, 6, 3.f, 0.04f, 0.52f, 1.0f, 0.95f);
 
     SGLTex cpuLbl = g_texCache.getText("CPU  " + std::to_string(snap.cpuPct) + "%", "SF Pro Text 9", 1, 1, 1, 0.85f, false);
-    if (cpuLbl.id) g_glassEngine.drawTextureQuad(cpuLbl.id, rx + 18.f * scale, sysY + 40.f * scale, (float)cpuLbl.w, (float)cpuLbl.h, fbW, fbH, alpha);
+    if (cpuLbl.id) g_glassEngine.drawTextureQuad(cpuLbl.id, rx + 18.f * scale, sysY + 40.f * scale, (float)cpuLbl.w, (float)cpuLbl.h, fbW, fbH, alpha, sysInk);
     if (barBg.id) g_glassEngine.drawTextureQuad(barBg.id, rx + 18.f * scale, sysY + 58.f * scale, barW, 6.f * scale, fbW, fbH, alpha);
     if (barFg.id) g_glassEngine.drawTextureQuad(barFg.id, rx + 18.f * scale, sysY + 58.f * scale, std::max(6.f * scale, barW * snap.cpuPct / 100.f), 6.f * scale, fbW, fbH, alpha);
 
     char ramBuf[48];
     std::snprintf(ramBuf, sizeof(ramBuf), "RAM  %.1f / %.0f GB", snap.ramUsedGb, snap.ramTotalGb);
     SGLTex ramLbl = g_texCache.getText(ramBuf, "SF Pro Text 9", 1, 1, 1, 0.85f, false);
-    if (ramLbl.id) g_glassEngine.drawTextureQuad(ramLbl.id, rx + 18.f * scale, sysY + 76.f * scale, (float)ramLbl.w, (float)ramLbl.h, fbW, fbH, alpha);
+    if (ramLbl.id) g_glassEngine.drawTextureQuad(ramLbl.id, rx + 18.f * scale, sysY + 76.f * scale, (float)ramLbl.w, (float)ramLbl.h, fbW, fbH, alpha, sysInk);
     if (barBg.id) g_glassEngine.drawTextureQuad(barBg.id, rx + 18.f * scale, sysY + 94.f * scale, barW, 6.f * scale, fbW, fbH, alpha);
     if (barFg.id) g_glassEngine.drawTextureQuad(barFg.id, rx + 18.f * scale, sysY + 94.f * scale, std::max(6.f * scale, barW * snap.ramPct / 100.f), 6.f * scale, fbW, fbH, alpha);
 
@@ -119,17 +122,18 @@ void CDesktopWidgets::draw(const SShellConfig& cfg, const SSystemSnapshot& snap,
     const float medY = sysY + sysH + gap;
     const float medH = 104.0f * scale;
     drawGlass(rx, medY, colW, medH, 22.f * scale);
+    float medInk = g_glassEngine.adaptiveInk("wid_media", rx, medY, colW, medH, fbW, fbH, wTint, cfg.glassTint);
     SGLTex medTitle = g_texCache.getText(snap.mediaTitle, "SF Pro Text Bold 10", 1, 1, 1, 0.96f, false);
     SGLTex mArt = snap.mediaArtist.empty() ? SGLTex{} : g_texCache.getText(snap.mediaArtist, "SF Pro Text 8", 1, 1, 1, 0.70f, false);
-    if (medTitle.id) g_glassEngine.drawTextureQuad(medTitle.id, rx + 18.f * scale, medY + 14.f * scale, std::min(colW - 36.f * scale, (float)medTitle.w), (float)medTitle.h, fbW, fbH, alpha);
-    if (mArt.id) g_glassEngine.drawTextureQuad(mArt.id, rx + 18.f * scale, medY + 34.f * scale, std::min(colW - 36.f * scale, (float)mArt.w), (float)mArt.h, fbW, fbH, alpha);
+    if (medTitle.id) g_glassEngine.drawTextureQuad(medTitle.id, rx + 18.f * scale, medY + 14.f * scale, std::min(colW - 36.f * scale, (float)medTitle.w), (float)medTitle.h, fbW, fbH, alpha, medInk);
+    if (mArt.id) g_glassEngine.drawTextureQuad(mArt.id, rx + 18.f * scale, medY + 34.f * scale, std::min(colW - 36.f * scale, (float)mArt.w), (float)mArt.h, fbW, fbH, alpha, medInk);
 
     SGLTex prevI = g_texCache.getSvgTinted("/usr/share/icons/MacTahoe/actions/16/media-skip-backward.svg", 16, 16, 1, 1, 1, 0.95f);
     SGLTex playI = g_texCache.getSvgTinted(snap.mediaPlaying ? "/usr/share/icons/MacTahoe/actions/16/media-playback-pause.svg" : "/usr/share/icons/MacTahoe/actions/16/media-playback-start.svg", 18, 18, 1, 1, 1, 0.98f);
     SGLTex nextI = g_texCache.getSvgTinted("/usr/share/icons/MacTahoe/actions/16/media-skip-forward.svg", 16, 16, 1, 1, 1, 0.95f);
-    if (prevI.id) { g_glassEngine.drawTextureQuad(prevI.id, rx + 44.f * scale, medY + 66.f * scale, 16, 16, fbW, fbH, alpha); m_hits.push_back({rx + 36.f * scale, medY + 58.f * scale, 32, 32, "playerctl previous"}); }
-    if (playI.id) { g_glassEngine.drawTextureQuad(playI.id, rx + colW * 0.5f - 9.f, medY + 65.f * scale, 18, 18, fbW, fbH, alpha); m_hits.push_back({rx + colW * 0.5f - 16.f, medY + 58.f * scale, 32, 32, "playerctl play-pause"}); }
-    if (nextI.id) { g_glassEngine.drawTextureQuad(nextI.id, rx + colW - 60.f * scale, medY + 66.f * scale, 16, 16, fbW, fbH, alpha); m_hits.push_back({rx + colW - 68.f * scale, medY + 58.f * scale, 32, 32, "playerctl next"}); }
+    if (prevI.id) { g_glassEngine.drawTextureQuad(prevI.id, rx + 44.f * scale, medY + 66.f * scale, 16, 16, fbW, fbH, alpha, medInk); m_hits.push_back({rx + 36.f * scale, medY + 58.f * scale, 32, 32, "playerctl previous"}); }
+    if (playI.id) { g_glassEngine.drawTextureQuad(playI.id, rx + colW * 0.5f - 9.f, medY + 65.f * scale, 18, 18, fbW, fbH, alpha, medInk); m_hits.push_back({rx + colW * 0.5f - 16.f, medY + 58.f * scale, 32, 32, "playerctl play-pause"}); }
+    if (nextI.id) { g_glassEngine.drawTextureQuad(nextI.id, rx + colW - 60.f * scale, medY + 66.f * scale, 16, 16, fbW, fbH, alpha, medInk); m_hits.push_back({rx + colW - 68.f * scale, medY + 58.f * scale, 32, 32, "playerctl next"}); }
 }
 
 bool CDesktopWidgets::onMouseButton(float mx, float my, bool pressed) {

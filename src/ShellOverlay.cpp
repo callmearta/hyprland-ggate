@@ -438,6 +438,11 @@ void CShellOverlay::warmUpTextures(float scale) {
     if (!snap.mediaArtist.empty()) g_texCache.getText(snap.mediaArtist, "SF Pro Text 8", 1, 1, 1, 0.7f, false);
 }
 
+bool CShellOverlay::isAnimating() const {
+    return m_wasAnimating || m_dockVisualAnim || m_settings.isAnimating() ||
+           m_notifPanel.isAnimating() || m_toastsAnim || g_glassEngine.isAdaptiveAnimating();
+}
+
 void CShellOverlay::render(Render::CRenderContext& ctx, PHLMONITOR pMonitor) {
     if (!pMonitor || !ctx.m_data.currentFB) return;
     auto curFB = Hyprutils::Memory::dc<Render::GL::CGLFramebuffer*>(ctx.m_data.currentFB.get());
@@ -448,6 +453,7 @@ void CShellOverlay::render(Render::CRenderContext& ctx, PHLMONITOR pMonitor) {
     const float scale = pMonitor->m_scale;
 
     m_dockVisualAnim = false;
+    g_glassEngine.beginAdaptiveFrame(m_lastDt);
     warmUpTextures(scale);
 
     const bool showW = (m_widgetsVis > 0.005f);
@@ -455,7 +461,11 @@ void CShellOverlay::render(Render::CRenderContext& ctx, PHLMONITOR pMonitor) {
                              (m_barVis > 0.005f && m_cfg.barBgMode != 0) ||
                              m_settings.isVisible() || m_notifPanel.isVisible() || m_toastsAnim || showW);
     if (m_barVis <= 0.005f && !needsGlass) return;
-    if (needsGlass && !g_glassEngine.captureBackdrop(curFB->getFBID(), fbW, fbH)) return;
+    if (needsGlass) {
+        if (!g_glassEngine.captureBackdrop(curFB->getFBID(), fbW, fbH)) return;
+    } else {
+        g_glassEngine.captureLuma(curFB->getFBID(), fbW, fbH);
+    }
     if (!g_glassEngine.beginFrame(fbW, fbH)) return;
 
     auto snap = g_sysState.snapshot();
@@ -494,13 +504,26 @@ void CShellOverlay::drawTopBar(PHLMONITOR pMonitor, int fbW, int fbH, float scal
         if (pill.id) g_glassEngine.drawTextureQuad(pill.id, 10.f * scale, barY + 2.f * scale, static_cast<float>(fbW) - 20.f * scale, barH - 4.f * scale, fbW, fbH, ease);
     }
 
+    auto barInk = [&](const std::string& id, float x, float w) -> float {
+        if (m_cfg.barBgMode == 3) {
+            float luma = m_cfg.darkMode ? 0.12f : 0.95f;
+            std::array<float, 4> tc = {luma, luma, luma, 1.0f};
+            return g_glassEngine.adaptiveInk(id, x, 0.0f, w, barH, fbW, fbH, tc, m_cfg.barOpacity * 0.72f);
+        }
+        if (m_cfg.barBgMode == 1 || m_cfg.barBgMode == 2) {
+            return g_glassEngine.adaptiveInk(id, x, 0.0f, w, barH, fbW, fbH, m_cfg.tintRgb(), m_cfg.barTint);
+        }
+        return g_glassEngine.adaptiveInk(id, x, 0.0f, w, barH, fbW, fbH);
+    };
+
     const float pad = 16.0f * scale;
     float lx = pad;
 
     const int logoS = static_cast<int>(15 * scale);
     SGLTex appleTex = g_texCache.getSvgTinted(resolveIcon("start-here-symbolic.svg", "/usr/share/icons/MacTahoe/status/16/start-here-symbolic.svg"), logoS, logoS, 1.f, 1.f, 1.f, 0.96f);
     if (appleTex.id) {
-        g_glassEngine.drawTextureQuad(appleTex.id, lx, barY + (barH - logoS) * 0.5f, static_cast<float>(logoS), static_cast<float>(logoS), fbW, fbH, ease);
+        float ink = barInk("bar_apple", lx, static_cast<float>(logoS));
+        g_glassEngine.drawTextureQuad(appleTex.id, lx, barY + (barH - logoS) * 0.5f, static_cast<float>(logoS), static_cast<float>(logoS), fbW, fbH, ease, ink);
     }
     m_barHits.push_back({lx - 6, 0, logoS + 14.f, barH, "apple"});
     lx += logoS + 16.0f * scale;
@@ -899,30 +922,35 @@ void CShellOverlay::drawControlCenter(PHLMONITOR, int fbW, int fbH, float scale)
     const bool expTop = (m_ccExpanded == "net" || m_ccExpanded == "bt");
     const float topShift = expTop ? expH + gap * expEase : 0.0f;
 
+    const std::array<float, 4> ccTint = m_cfg.darkMode ? std::array<float, 4>{0.18f, 0.20f, 0.26f, 1.f} : std::array<float, 4>{0.95f, 0.96f, 0.99f, 1.f};
+
     // Row 0: Wi-Fi + Media
     if (float r0 = rowEase(0); r0 > 0.005f) {
         float dy = -14.0f * scale * (1.0f - r0);
         float y0 = by + dy;
         drawGlass(bx, y0, colW, 56.f * scale, 28.f * scale, r0);
+        float netInk = g_glassEngine.adaptiveInk("cc_net", bx, y0, colW, 56.f * scale, fbW, fbH, ccTint, m_cfg.glassTint);
         m_ccHits.push_back({bx, y0, 48.f * scale, 56.f * scale, "wifi"});
         m_ccHits.push_back({bx + 48.f * scale, y0, colW - 48.f * scale, 56.f * scale, "exp_net"});
-        SGLTex wfCircle = g_texCache.getSolidPill(38, 38, 19.f, (snap.wifiEnabled || snap.ethConnected) ? 1.f : 0.3f, (snap.wifiEnabled || snap.ethConnected) ? 1.f : 0.3f, (snap.wifiEnabled || snap.ethConnected) ? 1.f : 0.35f, (snap.wifiEnabled || snap.ethConnected) ? 1.f : 0.3f);
-        if (wfCircle.id) g_glassEngine.drawTextureQuad(wfCircle.id, bx + 9, y0 + 9, 38, 38, fbW, fbH, r0);
-        SGLTex wfIco = g_texCache.getSvgTinted(resolveIcon("network-wireless-connected.svg", "/usr/share/icons/MacTahoe/status/16/network-wireless-connected.svg"), 18, 18, (snap.wifiEnabled || snap.ethConnected) ? 0.04f : 1.f, (snap.wifiEnabled || snap.ethConnected) ? 0.52f : 1.f, 1.f, 1.f);
-        if (wfIco.id) g_glassEngine.drawTextureQuad(wfIco.id, bx + 19, y0 + 19, 18, 18, fbW, fbH, r0);
+        bool netOn = (snap.wifiEnabled || snap.ethConnected);
+        SGLTex wfCircle = g_texCache.getSolidPill(38, 38, 19.f, netOn ? 1.f : 0.3f, netOn ? 1.f : 0.3f, netOn ? 1.f : 0.35f, netOn ? 1.f : 0.3f);
+        if (wfCircle.id) g_glassEngine.drawTextureQuad(wfCircle.id, bx + 9, y0 + 9, 38, 38, fbW, fbH, r0, netOn ? 0.0f : netInk);
+        SGLTex wfIco = g_texCache.getSvgTinted(resolveIcon("network-wireless-connected.svg", "/usr/share/icons/MacTahoe/status/16/network-wireless-connected.svg"), 18, 18, netOn ? 0.04f : 1.f, netOn ? 0.52f : 1.f, 1.f, 1.f);
+        if (wfIco.id) g_glassEngine.drawTextureQuad(wfIco.id, bx + 19, y0 + 19, 18, 18, fbW, fbH, r0, netOn ? 0.0f : netInk);
         SGLTex wfLbl = g_texCache.getText("Network", "SF Pro Text Bold 10", 1, 1, 1, 0.96f, false);
         std::string netSub = snap.wifiEnabled ? snap.wifiSsid : (snap.ethConnected ? "Wired" : "Off");
         SGLTex wfSub = g_texCache.getText(netSub, "SF Pro Text 8", 1, 1, 1, 0.72f, false);
         SGLTex chevN = g_texCache.getText(m_ccExpanded == "net" ? "⌄" : "›", "SF Pro Text Bold 11", 1, 1, 1, 0.65f, false);
-        if (wfLbl.id) g_glassEngine.drawTextureQuad(wfLbl.id, bx + 54, y0 + 11, static_cast<float>(wfLbl.w), static_cast<float>(wfLbl.h), fbW, fbH, r0);
-        if (wfSub.id) g_glassEngine.drawTextureQuad(wfSub.id, bx + 54, y0 + 30, std::min(78.f, (float)wfSub.w), static_cast<float>(wfSub.h), fbW, fbH, r0);
-        if (chevN.id) g_glassEngine.drawTextureQuad(chevN.id, bx + colW - 18.f * scale, y0 + 18.f * scale, (float)chevN.w, (float)chevN.h, fbW, fbH, r0);
+        if (wfLbl.id) g_glassEngine.drawTextureQuad(wfLbl.id, bx + 54, y0 + 11, static_cast<float>(wfLbl.w), static_cast<float>(wfLbl.h), fbW, fbH, r0, netInk);
+        if (wfSub.id) g_glassEngine.drawTextureQuad(wfSub.id, bx + 54, y0 + 30, std::min(78.f, (float)wfSub.w), static_cast<float>(wfSub.h), fbW, fbH, r0, netInk);
+        if (chevN.id) g_glassEngine.drawTextureQuad(chevN.id, bx + colW - 18.f * scale, y0 + 18.f * scale, (float)chevN.w, (float)chevN.h, fbW, fbH, r0, netInk);
 
         drawGlass(rx, y0, colW, 122.f * scale, 24.f * scale, r0);
+        float medInk = g_glassEngine.adaptiveInk("cc_media", rx, y0, colW, 122.f * scale, fbW, fbH, ccTint, m_cfg.glassTint);
         SGLTex mTitle = g_texCache.getText(snap.mediaTitle, "SF Pro Text Bold 10", 1, 1, 1, 0.96f, false);
         SGLTex mArt = g_texCache.getText(snap.mediaArtist, "SF Pro Text 8", 1, 1, 1, 0.7f, false);
-        if (mTitle.id) g_glassEngine.drawTextureQuad(mTitle.id, rx + 14, y0 + 16, std::min(colW - 28, (float)mTitle.w), static_cast<float>(mTitle.h), fbW, fbH, r0);
-        if (mArt.id && !snap.mediaArtist.empty()) g_glassEngine.drawTextureQuad(mArt.id, rx + 14, y0 + 36, std::min(colW - 28, (float)mArt.w), static_cast<float>(mArt.h), fbW, fbH, r0);
+        if (mTitle.id) g_glassEngine.drawTextureQuad(mTitle.id, rx + 14, y0 + 16, std::min(colW - 28, (float)mTitle.w), static_cast<float>(mTitle.h), fbW, fbH, r0, medInk);
+        if (mArt.id && !snap.mediaArtist.empty()) g_glassEngine.drawTextureQuad(mArt.id, rx + 14, y0 + 36, std::min(colW - 28, (float)mArt.w), static_cast<float>(mArt.h), fbW, fbH, r0, medInk);
         SGLTex prevI = g_texCache.getSvgTinted(resolveIcon("media-skip-backward.svg", "/usr/share/icons/MacTahoe/status/16/media-skip-backward.svg"), 16, 16, 1, 1, 1, 0.95f);
         SGLTex playI = g_texCache.getSvgTinted(snap.mediaPlaying ? resolveIcon("media-playback-pause.svg", "/usr/share/icons/MacTahoe/status/16/media-playback-pause.svg") : resolveIcon("media-playback-start.svg", "/usr/share/icons/MacTahoe/status/16/media-playback-start.svg"), 18, 18, 1, 1, 1, 0.98f);
         SGLTex nextI = g_texCache.getSvgTinted(resolveIcon("media-skip-forward.svg", "/usr/share/icons/MacTahoe/status/16/media-skip-forward.svg"), 16, 16, 1, 1, 1, 0.95f);
@@ -1092,6 +1120,7 @@ void CShellOverlay::drawDropdownMenu(PHLMONITOR pMonitor, int fbW, int fbH, floa
     gp.ior = m_cfg.glassIor; gp.dispersion = m_cfg.glassDispersion; gp.frost = m_cfg.glassFrost * scale; gp.rim = m_cfg.glassRim;
     gp.saturation = m_cfg.glassSaturation; gp.glassPad = 10.f * scale; gp.shadowAmt = m_cfg.glassShadow; gp.opacity = ease;
     g_glassEngine.drawGlassCard(gp, fbW, fbH);
+    float menuInk = g_glassEngine.adaptiveInk("menu_popup", mx, my, mw, mh, fbW, fbH, gp.tintColor, m_cfg.glassTint);
 
     const float localMX = static_cast<float>((m_mousePos.x - pMonitor->m_position.x) * scale);
     const float localMY = static_cast<float>((m_mousePos.y - pMonitor->m_position.y) * scale);

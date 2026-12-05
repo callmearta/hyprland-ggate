@@ -199,14 +199,47 @@ void CSystemState::pollOnce() {
         }
     }
 
-    // Weather (Tehran, cached 15 min)
+    // Weather (auto-detected via IP or GGATE_LAT/GGATE_LON/GGATE_CITY, cached 15 min)
     static auto lastWeather = std::chrono::steady_clock::time_point{};
-    static std::string cachedTemp = "--°", cachedDesc = "Tehran", cachedFeels = "";
+    static std::string cachedTemp = "--°", cachedCity = "Weather", cachedDesc = "", cachedFeels = "";
+    static std::string cachedLat, cachedLon;
     auto nowW = std::chrono::steady_clock::now();
     if (lastWeather == std::chrono::steady_clock::time_point{} ||
         std::chrono::duration_cast<std::chrono::minutes>(nowW - lastWeather).count() >= 15) {
         lastWeather = nowW;
-        std::string wjson = runCmd("curl -s --max-time 3 'https://api.open-meteo.com/v1/forecast?latitude=35.6824&longitude=51.4158&current=temperature_2m,apparent_temperature,weather_code' 2>/dev/null");
+        if (cachedLat.empty()) {
+            const char* eLat = std::getenv("GGATE_LAT");
+            const char* eLon = std::getenv("GGATE_LON");
+            const char* eCity = std::getenv("GGATE_CITY");
+            if (eLat && eLon) {
+                cachedLat = eLat;
+                cachedLon = eLon;
+                if (eCity) cachedCity = eCity;
+            } else {
+                std::string loc = runCmd("curl -s --max-time 3 'http://ip-api.com/json/?fields=city,lat,lon' 2>/dev/null");
+                auto extractStr = [&](const char* k) -> std::string {
+                    auto p = loc.find(k);
+                    if (p == std::string::npos) return "";
+                    p = loc.find(':', p);
+                    auto q1 = loc.find('"', p);
+                    auto q2 = (q1 == std::string::npos) ? std::string::npos : loc.find('"', q1 + 1);
+                    return (q1 != std::string::npos && q2 != std::string::npos) ? loc.substr(q1 + 1, q2 - q1 - 1) : "";
+                };
+                auto extractNum = [&](const char* k) -> std::string {
+                    auto p = loc.find(k);
+                    if (p == std::string::npos) return "";
+                    p = loc.find(':', p);
+                    if (p == std::string::npos) return "";
+                    try { return std::to_string(std::stof(loc.substr(p + 1))); } catch (...) { return ""; }
+                };
+                std::string c = extractStr("\"city\"");
+                std::string la = extractNum("\"lat\"");
+                std::string lo = extractNum("\"lon\"");
+                if (!c.empty()) cachedCity = c;
+                if (!la.empty() && !lo.empty()) { cachedLat = la; cachedLon = lo; }
+            }
+        }
+        std::string wjson = cachedLat.empty() ? "" : runCmd(("curl -s --max-time 3 'https://api.open-meteo.com/v1/forecast?latitude=" + cachedLat + "&longitude=" + cachedLon + "&current=temperature_2m,apparent_temperature,weather_code' 2>/dev/null").c_str());
         auto findNum = [&](const char* k, float& out) -> bool {
             auto p = wjson.find(k);
             if (p == std::string::npos) return false;
@@ -237,6 +270,7 @@ void CSystemState::pollOnce() {
         }
     }
     next.weatherTemp = cachedTemp;
+    next.weatherCity = cachedCity;
     next.weatherDesc = cachedDesc;
     next.weatherFeels = cachedFeels;
 
