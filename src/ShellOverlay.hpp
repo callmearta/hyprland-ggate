@@ -135,8 +135,17 @@ class CShellOverlay {
     std::vector<float> m_iconScale;
     std::vector<SDockBounce> m_iconBounce;
     std::vector<float> m_dotWidth;
+    std::vector<float> m_iconOffX;
+    int m_dockPressIdx = -1;
+    bool m_dockDragging = false;
+    float m_dockPressX = 0.0f;
+    float m_dockPressY = 0.0f;
+    float m_dockDragCurX = 0.0f;
     float m_knobStretch[2] = {0.f, 0.f};
     float m_menuHoverY = -1.f;
+
+    void saveDockOrder() const;
+    void activateDockItem(size_t idx, int button, PHLMONITOR mon);
 };
 
 __attribute__((visibility("hidden"))) extern CShellOverlay g_shellOverlay;

@@ -109,6 +109,7 @@ void CShellOverlay::init() {
     m_iconScale.assign(32, 1.0f);
     m_iconBounce.assign(32, SDockBounce{});
     m_dotWidth.assign(32, 0.0f);
+    m_iconOffX.assign(32, 0.0f);
     m_hideTimer = makeShared<CEventLoopTimer>(std::nullopt, [](SP<CEventLoopTimer>, void*) {
         if (auto m = Desktop::focusState()->monitor()) g_pHyprRenderer->damageMonitor(m);
     }, nullptr);
@@ -300,7 +301,7 @@ void CShellOverlay::tickAnimations(PHLMONITOR pMonitor) {
     const bool dockZone = (m_dockVis < 0.3f) ? (ly >= monH - 6.0f && ly <= monH) : (ly >= monH - 96.0f && ly <= monH);
 
     if (barZone || popupOpen) m_lastBarHoverTime = now;
-    if (dockZone || m_activeAppMenu == "dock") m_lastDockHoverTime = now;
+    if (dockZone || m_activeAppMenu == "dock" || m_dockDragging) m_lastDockHoverTime = now;
 
     const auto barElapsed = std::chrono::duration_cast<std::chrono::milliseconds>(now - m_lastBarHoverTime).count();
     const auto dockElapsed = std::chrono::duration_cast<std::chrono::milliseconds>(now - m_lastDockHoverTime).count();
@@ -349,7 +350,7 @@ void CShellOverlay::tickAnimations(PHLMONITOR pMonitor) {
         if (m_ccExpAnimT <= 0.005f) m_ccLastExpanded.clear();
     }
     m_menuVis = damp(m_menuVis, (m_appleMenuOpen || !m_activeAppMenu.empty()) ? 1.0f : 0.0f, 18.0f, dt);
-    m_tipAlpha = damp(m_tipAlpha, (m_hoveredDockIdx >= 0 && m_dockVis > 0.5f) ? 1.0f : 0.0f, 16.0f, dt);
+    m_tipAlpha = damp(m_tipAlpha, (!m_dockDragging && m_hoveredDockIdx >= 0 && m_dockVis > 0.5f) ? 1.0f : 0.0f, 16.0f, dt);
 
     bool animating = (std::abs(m_barVis - prevBar) > 0.001f) ||
                      (std::abs(m_dockVis - prevDock) > 0.001f) ||
@@ -385,7 +386,7 @@ void CShellOverlay::tickAnimations(PHLMONITOR pMonitor) {
         if (b.active) animating = true;
     }
 
-    if (m_dockVis > 0.01f && m_dockHoverAmt > 0.01f) animating = true;
+    if ((m_dockVis > 0.01f && m_dockHoverAmt > 0.01f) || m_dockDragging) animating = true;
     m_wasAnimating = animating;
 }
 
@@ -646,6 +647,15 @@ void CShellOverlay::drawDock(PHLMONITOR pMonitor, int fbW, int fbH, float scale)
     if (m_iconScale.size() < items.size()) m_iconScale.resize(items.size(), 1.0f);
     if (m_iconBounce.size() < items.size()) m_iconBounce.resize(items.size(), SDockBounce{});
     if (m_dotWidth.size() < items.size()) m_dotWidth.resize(items.size(), 0.0f);
+    if (m_iconOffX.size() < items.size()) m_iconOffX.resize(items.size(), 0.0f);
+    for (size_t i = 0; i < items.size(); ++i) {
+        if (std::abs(m_iconOffX[i]) > 0.3f) {
+            m_iconOffX[i] = damp(m_iconOffX[i], 0.0f, 22.0f, m_lastDt);
+            m_dockVisualAnim = true;
+        } else {
+            m_iconOffX[i] = 0.0f;
+        }
+    }
 
     const float ease = m_dockVis;
     const float tile = m_cfg.dockIconSize * scale;
@@ -731,6 +741,8 @@ void CShellOverlay::drawDock(PHLMONITOR pMonitor, int fbW, int fbH, float scale)
     for (char& c : focusLow) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
 
     float cx = dockX + padX;
+    float pinMinX = cx, pinMaxX = cx;
+    std::string dragIconPath;
     for (size_t i = 0; i < items.size(); ++i) {
         const auto& item = items[i];
         if (item.isDivider) {
@@ -741,6 +753,7 @@ void CShellOverlay::drawDock(PHLMONITOR pMonitor, int fbW, int fbH, float scale)
         }
 
         const float slotW = tile * m_iconScale[i];
+        if (i < m_pinned.size()) pinMaxX = cx + slotW;
         float bounceY = 0.0f, scaleX = 1.0f, scaleY = 1.0f;
         const auto& b = m_iconBounce[i];
         if (b.active) {
@@ -776,15 +789,19 @@ void CShellOverlay::drawDock(PHLMONITOR pMonitor, int fbW, int fbH, float scale)
         }
         const float drawW = slotW * scaleX;
         const float drawH = slotW * scaleY;
-        const float ix = cx + (slotW - drawW) * 0.5f;
+        const float ix = cx + (slotW - drawW) * 0.5f + m_iconOffX[i];
         const float iy = dockY + padTop + (tile - drawH) + bounceY;
 
         std::string iconPath = item.isTrash
             ? (snap.trashFull ? resolveIcon("user-trash-full.svg", "/usr/share/icons/MacTahoe/status/16/user-trash-full.svg") : resolveIcon("user-trash.svg", "/usr/share/icons/MacTahoe/status/16/user-trash.svg"))
             : item.iconPath;
-        SGLTex iconTex = loadAppIcon(iconPath, static_cast<int>(tile * 1.6f));
-        if (iconTex.id) {
-            g_glassEngine.drawTextureQuad(iconTex.id, ix, iy, drawW, drawH, fbW, fbH, ease);
+        if (m_dockDragging && static_cast<int>(i) == m_dockPressIdx) {
+            dragIconPath = iconPath;
+        } else {
+            SGLTex iconTex = loadAppIcon(iconPath, static_cast<int>(tile * 1.6f));
+            if (iconTex.id) {
+                g_glassEngine.drawTextureQuad(iconTex.id, ix, iy, drawW, drawH, fbW, fbH, ease);
+            }
         }
 
         bool open = false;
@@ -799,13 +816,24 @@ void CShellOverlay::drawDock(PHLMONITOR pMonitor, int fbW, int fbH, float scale)
         bool isFocused = !item.matchClass.empty() && !focusLow.empty() && focusLow.find(item.matchClass) != std::string::npos;
         float targetDot = m_cfg.dockShowDots ? (isFocused ? 14.0f * scale : (open ? 5.0f * scale : 0.0f)) : 0.0f;
         m_dotWidth[i] = damp(m_dotWidth[i], targetDot, 18.0f, m_lastDt);
-        if (m_dotWidth[i] > 1.0f) {
+        if (m_dotWidth[i] > 1.0f && !(m_dockDragging && static_cast<int>(i) == m_dockPressIdx)) {
             SGLTex dot = g_texCache.getSolidPill(16, 4, 2.f, 1.f, 1.f, 1.f, 0.94f);
-            if (dot.id) g_glassEngine.drawTextureQuad(dot.id, cx + (slotW - m_dotWidth[i]) * 0.5f, dockY + dockH - 6.0f * scale, m_dotWidth[i], 4.f, fbW, fbH, ease);
+            if (dot.id) g_glassEngine.drawTextureQuad(dot.id, cx + (slotW - m_dotWidth[i]) * 0.5f + m_iconOffX[i], dockY + dockH - 6.0f * scale, m_dotWidth[i], 4.f, fbW, fbH, ease);
         }
 
         m_dockHits.push_back({cx, dockY, slotW, dockH, std::to_string(i)});
         cx += slotW + gap;
+    }
+
+    if (m_dockDragging && m_dockPressIdx >= 0 && static_cast<size_t>(m_dockPressIdx) < m_pinned.size() && !dragIconPath.empty()) {
+        const float dragDim = tile * std::max(1.12f, m_cfg.dockHoverScale * 0.92f);
+        const float dragCenterX = std::clamp(m_dockDragCurX, pinMinX + tile * 0.3f, pinMaxX - tile * 0.3f);
+        const float ix = dragCenterX - dragDim * 0.5f;
+        const float iy = dockY + padTop + (tile - dragDim) - 10.0f * scale;
+        SGLTex iconTex = loadAppIcon(dragIconPath, static_cast<int>(tile * 1.6f));
+        if (iconTex.id) {
+            g_glassEngine.drawTextureQuad(iconTex.id, ix, iy, dragDim, dragDim, fbW, fbH, ease * 0.95f);
+        }
     }
 
     // Gliding Liquid Glass Tooltip
@@ -1095,6 +1123,49 @@ void CShellOverlay::onMouseMove(Vector2D pos) {
     m_mousePos = pos;
     auto mon = Desktop::focusState()->monitor();
     if (!mon) return;
+    if (m_dockPressIdx >= 0) {
+        const float mx = static_cast<float>((pos.x - mon->m_position.x) * mon->m_scale);
+        const float my = static_cast<float>((pos.y - mon->m_position.y) * mon->m_scale);
+        if (!m_dockDragging && std::hypot(mx - m_dockPressX, my - m_dockPressY) >= 8.0f * mon->m_scale) {
+            m_dockDragging = true;
+            g_pHyprRenderer->setCursorFromName("grabbing", true);
+            m_pointerCursor = true;
+        }
+        if (m_dockDragging) {
+            m_dockDragCurX = mx;
+            int target = -1;
+            float bestD = 1e9f;
+            for (const auto& hit : m_dockHits) {
+                size_t hi = static_cast<size_t>(std::stoul(hit.id));
+                if (hi >= m_pinned.size()) continue;
+                float d = std::abs(mx - (hit.x + hit.w * 0.5f));
+                if (d < bestD) { bestD = d; target = static_cast<int>(hi); }
+            }
+            if (target >= 0 && target != m_dockPressIdx && static_cast<size_t>(target) < m_pinned.size()) {
+                int from = m_dockPressIdx, to = target;
+                float stride = (m_cfg.dockIconSize + m_cfg.dockGap) * mon->m_scale;
+                auto rotVec = [&](auto& v) {
+                    if (from < to) std::rotate(v.begin() + from, v.begin() + from + 1, v.begin() + to + 1);
+                    else std::rotate(v.begin() + to, v.begin() + from, v.begin() + from + 1);
+                };
+                rotVec(m_pinned);
+                rotVec(m_iconScale);
+                rotVec(m_iconBounce);
+                rotVec(m_dotWidth);
+                rotVec(m_iconOffX);
+                if (from < to) {
+                    for (int j = from; j < to; ++j) m_iconOffX[j] += stride;
+                } else {
+                    for (int j = to + 1; j <= from; ++j) m_iconOffX[j] -= stride;
+                }
+                m_dockPressIdx = to;
+            }
+            g_pHyprRenderer->setCursorFromName("grabbing", true);
+            m_pointerCursor = true;
+            g_pHyprRenderer->damageMonitor(mon);
+            return;
+        }
+    }
     if (m_settings.isOpen()) {
         const float mx = static_cast<float>((pos.x - mon->m_position.x) * mon->m_scale);
         const float my = static_cast<float>((pos.y - mon->m_position.y) * mon->m_scale);
@@ -1183,6 +1254,28 @@ void CShellOverlay::onMouseButton(Event::SCallbackInfo& info, IPointer::SButtonE
     }
     if (e.state != WL_POINTER_BUTTON_STATE_PRESSED) {
         m_dragSlider = 0;
+        if (m_dockPressIdx >= 0) {
+            info.cancelled = true;
+            int idx = m_dockPressIdx;
+            bool wasDragging = m_dockDragging;
+            m_dockPressIdx = -1;
+            m_dockDragging = false;
+            if (wasDragging) {
+                for (const auto& hit : m_dockHits) {
+                    if (hit.id == std::to_string(idx) && static_cast<size_t>(idx) < m_iconOffX.size()) {
+                        float slotCenter = hit.x + hit.w * 0.5f;
+                        m_iconOffX[idx] = std::clamp(m_dockDragCurX - slotCenter, -240.f * mon->m_scale, 240.f * mon->m_scale);
+                        break;
+                    }
+                }
+                saveDockOrder();
+                g_pHyprRenderer->setCursorFromName("pointer", true);
+                m_pointerCursor = true;
+            } else {
+                activateDockItem(static_cast<size_t>(idx), 272, mon);
+            }
+            g_pHyprRenderer->damageMonitor(mon);
+        }
         return;
     }
 
@@ -1298,42 +1391,16 @@ void CShellOverlay::onMouseButton(Event::SCallbackInfo& info, IPointer::SButtonE
     if (m_dockVis > 0.5f && hitTest(m_dockHits, id)) {
         info.cancelled = true;
         size_t idx = static_cast<size_t>(std::stoul(id));
-        auto items = buildDockList();
-        if (idx < items.size()) {
-            const auto& item = items[idx];
-
-            // Right-click (BTN_RIGHT = 273) -> context menu
-            if (e.button == 273 && !item.matchClass.empty()) {
-                closePopups();
-                m_activeAppMenu = "dock";
-                m_dockContextClass = item.matchClass;
-                m_dockContextCmd = item.launchCmd;
-                m_menuPopupX = std::clamp(mx / scale - 90.f, 12.f, static_cast<float>(mon->m_size.x) - 244.f);
-                m_menuPopupY = static_cast<float>(mon->m_size.y) - 160.f;
-                g_pHyprRenderer->damageMonitor(mon);
-                return;
-            }
-
-            bool focused = false;
-            if (e.button != 274 && !item.matchClass.empty()) { // middle-click (274) always launches new
-                for (const auto& w : Desktop::windowState()->windows()) {
-                    if (!validMapped(w)) continue;
-                    std::string cls = w->metadata().appID();
-                    for (char& c : cls) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-                    if (cls.find(item.matchClass) != std::string::npos) {
-                        Desktop::focusState()->fullWindowFocus(w, Desktop::FOCUS_REASON_CLICK);
-                        focused = true;
-                        break;
-                    }
-                }
-            }
-            if (focused) {
-                if (idx < m_iconBounce.size()) m_iconBounce[idx] = SDockBounce{true, false, 0.0f, 0, 1, item.matchClass};
-            } else if (!item.launchCmd.empty()) {
-                if (idx < m_iconBounce.size()) m_iconBounce[idx] = SDockBounce{true, true, 0.0f, 0, 3, item.matchClass};
-                CSystemState::spawnDetached(item.launchCmd);
-            }
+        if (e.button == 272 && idx < m_pinned.size()) {
+            m_dockPressIdx = static_cast<int>(idx);
+            m_dockDragging = false;
+            m_dockPressX = mx;
+            m_dockPressY = my;
+            m_dockDragCurX = mx;
+            g_pHyprRenderer->damageMonitor(mon);
+            return;
         }
+        activateDockItem(idx, static_cast<int>(e.button), mon);
         g_pHyprRenderer->damageMonitor(mon);
         return;
     }
@@ -1341,5 +1408,56 @@ void CShellOverlay::onMouseButton(Event::SCallbackInfo& info, IPointer::SButtonE
     if (m_controlCenterOpen || m_appleMenuOpen || !m_activeAppMenu.empty()) {
         closePopups();
         g_pHyprRenderer->damageMonitor(mon);
+    }
+}
+
+void CShellOverlay::saveDockOrder() const {
+    const std::string dir = CSystemState::homeDir() + "/.config/goldengate";
+    std::error_code ec;
+    std::filesystem::create_directories(dir, ec);
+    std::ofstream out(dir + "/dock.conf");
+    if (!out.is_open()) return;
+    out << "# Name|IconPath|MatchClass|LaunchCmd\n";
+    for (const auto& item : m_pinned) {
+        out << item.name << "|" << item.iconPath << "|" << item.matchClass << "|" << item.launchCmd << "\n";
+    }
+}
+
+void CShellOverlay::activateDockItem(size_t idx, int button, PHLMONITOR mon) {
+    auto items = buildDockList();
+    if (idx >= items.size()) return;
+    const auto& item = items[idx];
+
+    // Right-click (BTN_RIGHT = 273) -> context menu
+    if (button == 273 && !item.matchClass.empty()) {
+        closePopups();
+        m_activeAppMenu = "dock";
+        m_dockContextClass = item.matchClass;
+        m_dockContextCmd = item.launchCmd;
+        const float scale = mon->m_scale;
+        const float mx = static_cast<float>((m_mousePos.x - mon->m_position.x) * scale);
+        m_menuPopupX = std::clamp(mx / scale - 90.f, 12.f, static_cast<float>(mon->m_size.x) - 244.f);
+        m_menuPopupY = static_cast<float>(mon->m_size.y) - 160.f;
+        return;
+    }
+
+    bool focused = false;
+    if (button != 274 && !item.matchClass.empty()) {
+        for (const auto& w : Desktop::windowState()->windows()) {
+            if (!validMapped(w)) continue;
+            std::string cls = w->metadata().appID();
+            for (char& c : cls) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+            if (cls.find(item.matchClass) != std::string::npos) {
+                Desktop::focusState()->fullWindowFocus(w, Desktop::FOCUS_REASON_CLICK);
+                focused = true;
+                break;
+            }
+        }
+    }
+    if (focused) {
+        if (idx < m_iconBounce.size()) m_iconBounce[idx] = SDockBounce{true, false, 0.0f, 0, 1, item.matchClass};
+    } else if (!item.launchCmd.empty()) {
+        if (idx < m_iconBounce.size()) m_iconBounce[idx] = SDockBounce{true, true, 0.0f, 0, 3, item.matchClass};
+        CSystemState::spawnDetached(item.launchCmd);
     }
 }
