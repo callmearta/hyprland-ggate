@@ -85,16 +85,17 @@ void CNotifPanel::drawToasts(const SShellConfig& cfg, CNotifDaemon& daemon, int 
         gp.ior = cfg.glassIor; gp.dispersion = cfg.glassDispersion; gp.frost = cfg.glassFrost * scale; gp.rim = cfg.glassRim;
         gp.saturation = cfg.glassSaturation; gp.glassPad = 8.f * scale; gp.shadowAmt = cfg.glassShadow; gp.opacity = e;
         g_glassEngine.drawGlassCard(gp, fbW, fbH);
+        float ink = g_glassEngine.adaptiveInk("toast_" + std::to_string(n.id), tx, ty, tw, th, fbW, fbH, gp.tintColor, cfg.glassTint);
 
         SGLTex appT = g_texCache.getText(n.appName, "SF Pro Text Bold 9", 1, 1, 1, 0.72f, false);
         SGLTex timeT = g_texCache.getText(n.timeStr, "SF Pro Text 8", 1, 1, 1, 0.55f, false);
         SGLTex sumT = g_texCache.getText(n.summary, "SF Pro Text Bold 10", 1, 1, 1, 0.98f, false);
         SGLTex bodyT = n.body.empty() ? SGLTex{} : g_texCache.getText(n.body, "SF Pro Text 9", 1, 1, 1, 0.80f, false);
 
-        if (appT.id) g_glassEngine.drawTextureQuad(appT.id, tx + 14.f * scale, ty + 10.f * scale, std::min(tw - 80.f * scale, (float)appT.w), (float)appT.h, fbW, fbH, e);
-        if (timeT.id) g_glassEngine.drawTextureQuad(timeT.id, tx + tw - timeT.w - 14.f * scale, ty + 10.f * scale, (float)timeT.w, (float)timeT.h, fbW, fbH, e);
-        if (sumT.id) g_glassEngine.drawTextureQuad(sumT.id, tx + 14.f * scale, ty + 29.f * scale, std::min(tw - 28.f * scale, (float)sumT.w), (float)sumT.h, fbW, fbH, e);
-        if (bodyT.id) g_glassEngine.drawTextureQuad(bodyT.id, tx + 14.f * scale, ty + 49.f * scale, std::min(tw - 28.f * scale, (float)bodyT.w), (float)bodyT.h, fbW, fbH, e);
+        if (appT.id) g_glassEngine.drawTextureQuad(appT.id, tx + 14.f * scale, ty + 10.f * scale, std::min(tw - 80.f * scale, (float)appT.w), (float)appT.h, fbW, fbH, e, ink);
+        if (timeT.id) g_glassEngine.drawTextureQuad(timeT.id, tx + tw - timeT.w - 14.f * scale, ty + 10.f * scale, (float)timeT.w, (float)timeT.h, fbW, fbH, e, ink);
+        if (sumT.id) g_glassEngine.drawTextureQuad(sumT.id, tx + 14.f * scale, ty + 29.f * scale, std::min(tw - 28.f * scale, (float)sumT.w), (float)sumT.h, fbW, fbH, e, ink);
+        if (bodyT.id) g_glassEngine.drawTextureQuad(bodyT.id, tx + 14.f * scale, ty + 49.f * scale, std::min(tw - 28.f * scale, (float)bodyT.w), (float)bodyT.h, fbW, fbH, e, ink);
 
         m_toastHits.push_back({tx, ty, tw, th, 0, n.id});
         ty += th + 8.0f * scale;
@@ -137,17 +138,19 @@ void CNotifPanel::drawPanel(const SShellConfig& cfg, const SSystemSnapshot& snap
     m_panelX = px; m_panelY = by; m_panelW = pw; m_panelH = 610.0f * scale;
 
     // Row 0: Clock & Weather
+    const std::array<float, 4> npTint = cfg.darkMode ? std::array<float, 4>{0.18f, 0.20f, 0.26f, 1.f} : std::array<float, 4>{0.95f, 0.96f, 0.99f, 1.f};
     if (float r0 = rowEase(0); r0 > 0.005f) {
         float y0 = by - 14.f * scale * (1.0f - r0);
         drawGlass(px, y0, pw, 92.f * scale, 22.f * scale, r0);
+        float ink0 = g_glassEngine.adaptiveInk("np_clock", px, y0, pw, 92.f * scale, fbW, fbH, npTint, cfg.glassTint);
         SGLTex bigT = g_texCache.getText(snap.timeBigStr, "SF Pro Display Bold 26", 1, 1, 1, 0.98f, false);
         SGLTex dateT = g_texCache.getText(snap.dateFullStr, "SF Pro Text Medium 11", 1, 1, 1, 0.78f, false);
         SGLTex wTemp = g_texCache.getText(snap.weatherTemp, "SF Pro Display Bold 20", 1, 1, 1, 0.96f, false);
         SGLTex wDesc = g_texCache.getText(snap.weatherDesc, "SF Pro Text 9", 1, 1, 1, 0.72f, false);
-        if (bigT.id) g_glassEngine.drawTextureQuad(bigT.id, px + 18.f * scale, y0 + 14.f * scale, (float)bigT.w, (float)bigT.h, fbW, fbH, r0);
-        if (dateT.id) g_glassEngine.drawTextureQuad(dateT.id, px + 18.f * scale, y0 + 58.f * scale, (float)dateT.w, (float)dateT.h, fbW, fbH, r0);
-        if (wTemp.id) g_glassEngine.drawTextureQuad(wTemp.id, px + pw - wTemp.w - 18.f * scale, y0 + 18.f * scale, (float)wTemp.w, (float)wTemp.h, fbW, fbH, r0);
-        if (wDesc.id) g_glassEngine.drawTextureQuad(wDesc.id, px + pw - wDesc.w - 18.f * scale, y0 + 54.f * scale, (float)wDesc.w, (float)wDesc.h, fbW, fbH, r0);
+        if (bigT.id) g_glassEngine.drawTextureQuad(bigT.id, px + 18.f * scale, y0 + 14.f * scale, (float)bigT.w, (float)bigT.h, fbW, fbH, r0, ink0);
+        if (dateT.id) g_glassEngine.drawTextureQuad(dateT.id, px + 18.f * scale, y0 + 58.f * scale, (float)dateT.w, (float)dateT.h, fbW, fbH, r0, ink0);
+        if (wTemp.id) g_glassEngine.drawTextureQuad(wTemp.id, px + pw - wTemp.w - 18.f * scale, y0 + 18.f * scale, (float)wTemp.w, (float)wTemp.h, fbW, fbH, r0, ink0);
+        if (wDesc.id) g_glassEngine.drawTextureQuad(wDesc.id, px + pw - wDesc.w - 18.f * scale, y0 + 54.f * scale, (float)wDesc.w, (float)wDesc.h, fbW, fbH, r0, ink0);
     }
 
     // Row 1: Interactive Calendar

@@ -2,7 +2,9 @@
 
 #include <GLES3/gl32.h>
 #include <array>
+#include <cstdint>
 #include <string>
+#include <unordered_map>
 
 struct SGlassParams {
     float x = 0.f;
@@ -40,6 +42,16 @@ class CLiquidGlassEngine {
     // Captures current bound framebuffer into m_snapTex with mipmaps.
     bool captureBackdrop(GLuint curFB, int fbW, int fbH);
 
+    // Captures downsampled 64x36 luminance grid from srcFB via double-buffered PBO.
+    void captureLuma(GLuint srcFB, int fbW, int fbH);
+
+    // Per-frame adaptive ink state.
+    void beginAdaptiveFrame(float dt);
+    float sampleBackdropLuma(float x, float y, float w, float h, int fbW, int fbH) const;
+    float adaptiveInk(const std::string& id, float x, float y, float w, float h, int fbW, int fbH,
+                      std::array<float, 4> tintColor = {0.f, 0.f, 0.f, 0.f}, float tintAmount = 0.f);
+    bool isAdaptiveAnimating() const { return m_adaptiveAnimating; }
+
     // Save/restore GL state once per frame around drawGlassCard/drawTextureQuad.
     bool beginFrame(int fbW, int fbH);
     void endFrame();
@@ -48,7 +60,7 @@ class CLiquidGlassEngine {
     void drawGlassCard(const SGlassParams& p, int fbW, int fbH);
 
     // Draws a premultiplied RGBA texture quad at (x, y, w, h) in top-left origin.
-    void drawTextureQuad(GLuint texID, float x, float y, float w, float h, int fbW, int fbH, float alpha = 1.0f);
+    void drawTextureQuad(GLuint texID, float x, float y, float w, float h, int fbW, int fbH, float alpha = 1.0f, float darkInk = 0.0f);
 
     bool m_flipBackdropY = false;
 
@@ -84,6 +96,26 @@ class CLiquidGlassEngine {
 
     GLint m_qTex = -1;
     GLint m_qAlpha = -1;
+    GLint m_qDarkInk = -1;
+
+    static constexpr int kLumaW = 64;
+    static constexpr int kLumaH = 36;
+    GLuint m_lumaFB = 0;
+    GLuint m_lumaTex = 0;
+    GLuint m_lumaPBO[2] = {0, 0};
+    int m_lumaPboIdx = 0;
+    bool m_lumaPboPrimed = false;
+    bool m_lumaValid = false;
+    uint8_t m_lumaGrid[kLumaW * kLumaH] = {};
+
+    struct SAdaptiveEntry {
+        float cur = 0.0f;
+        float target = 0.0f;
+        bool init = false;
+    };
+    std::unordered_map<std::string, SAdaptiveEntry> m_adaptiveInk;
+    float m_adaptDt = 0.006f;
+    bool m_adaptiveAnimating = false;
 
     struct SFrameGLState {
         bool active = false;

@@ -130,7 +130,7 @@ APICALL EXPORT PLUGIN_DESCRIPTION_INFO PLUGIN_INIT(HANDLE handle) {
     HyprlandAPI::addLuaFunction(PHANDLE, "goldengate", "widgets", luaWidgets);
     HyprlandAPI::addLuaFunction(PHANDLE, "goldengate", "reload_config", luaReloadConfig);
 
-    return {"goldengate", "macOS Golden Gate 27 native Liquid Glass shell", "arta", "3.2.0"};
+    return {"goldengate", "macOS Golden Gate 27 native Liquid Glass shell", "arta", "3.3.0"};
 }
 
 APICALL EXPORT void PLUGIN_EXIT() {

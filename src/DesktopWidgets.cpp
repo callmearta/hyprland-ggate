@@ -27,15 +27,18 @@ void CDesktopWidgets::draw(const SShellConfig& cfg, const SSystemSnapshot& snap,
     const float topY = 48.0f * scale;
     const float gap = 14.0f * scale;
 
+    const std::array<float, 4> wTint = cfg.darkMode ? std::array<float, 4>{0.18f, 0.20f, 0.26f, 1.f} : std::array<float, 4>{0.95f, 0.96f, 0.99f, 1.f};
+
     // 1. Left-Top: Clock & Date Widget
     const float clkH = 116.0f * scale;
     drawGlass(lx, topY, colW, clkH, 22.f * scale);
+    float clkInk = g_glassEngine.adaptiveInk("wid_clk", lx, topY, colW, clkH, fbW, fbH, wTint, cfg.glassTint);
     SGLTex bigT = g_texCache.getText(snap.timeBigStr, "SF Pro Display Bold 28", 1, 1, 1, 0.98f, false);
     SGLTex dateT = g_texCache.getText(snap.dateFullStr, "SF Pro Text Medium 11", 1, 1, 1, 0.80f, false);
     SGLTex upT = g_texCache.getText("Up " + snap.uptimeStr, "SF Pro Text 8", 1, 1, 1, 0.56f, false);
-    if (bigT.id) g_glassEngine.drawTextureQuad(bigT.id, lx + 18.f * scale, topY + 14.f * scale, (float)bigT.w, (float)bigT.h, fbW, fbH, alpha);
-    if (dateT.id) g_glassEngine.drawTextureQuad(dateT.id, lx + 18.f * scale, topY + 60.f * scale, (float)dateT.w, (float)dateT.h, fbW, fbH, alpha);
-    if (upT.id) g_glassEngine.drawTextureQuad(upT.id, lx + 18.f * scale, topY + 86.f * scale, (float)upT.w, (float)upT.h, fbW, fbH, alpha);
+    if (bigT.id) g_glassEngine.drawTextureQuad(bigT.id, lx + 18.f * scale, topY + 14.f * scale, (float)bigT.w, (float)bigT.h, fbW, fbH, alpha, clkInk);
+    if (dateT.id) g_glassEngine.drawTextureQuad(dateT.id, lx + 18.f * scale, topY + 60.f * scale, (float)dateT.w, (float)dateT.h, fbW, fbH, alpha, clkInk);
+    if (upT.id) g_glassEngine.drawTextureQuad(upT.id, lx + 18.f * scale, topY + 86.f * scale, (float)upT.w, (float)upT.h, fbW, fbH, alpha, clkInk);
 
     // 2. Left-Bottom: Calendar Widget
     const float calY = topY + clkH + gap;

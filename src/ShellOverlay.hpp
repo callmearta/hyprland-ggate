@@ -58,7 +58,7 @@ class CShellOverlay {
     void toggleWidgets();
     void reloadConfig() { m_cfg.load(); }
     void closePopups();
-    bool isAnimating() const { return m_wasAnimating || m_dockVisualAnim || m_settings.isAnimating() || m_notifPanel.isAnimating() || m_toastsAnim; }
+    bool isAnimating() const;
 
     SShellConfig m_cfg;
     CSettingsPanel m_settings;

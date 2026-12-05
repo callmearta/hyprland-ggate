@@ -4,6 +4,7 @@ CLiquidGlassEngine g_glassEngine;
 #include "liquid_glass_shader.hpp"
 #include <EGL/egl.h>
 #include <algorithm>
+#include <cmath>
 #include <cstring>
 #include <string>
 
@@ -100,8 +101,12 @@ in vec2 qt_TexCoord0;
 out vec4 fragColor;
 uniform sampler2D uTex;
 uniform float uAlpha;
+uniform float uDarkInk;
 void main() {
-    fragColor = texture(uTex, qt_TexCoord0) * uAlpha;
+    vec4 c = texture(uTex, qt_TexCoord0);
+    float glyph = max(c.r, max(c.g, c.b));
+    vec4 darkVer = vec4(vec3(0.06, 0.07, 0.09) * glyph, glyph);
+    fragColor = mix(c, darkVer, uDarkInk) * uAlpha;
 }
 )GLSL";
 
@@ -115,12 +120,17 @@ void CLiquidGlassEngine::destroy() {
     if (eglGetCurrentContext() != EGL_NO_CONTEXT) {
         if (m_snapFB) glDeleteFramebuffers(1, &m_snapFB);
         if (m_snapTex) glDeleteTextures(1, &m_snapTex);
+        if (m_lumaFB) glDeleteFramebuffers(1, &m_lumaFB);
+        if (m_lumaTex) glDeleteTextures(1, &m_lumaTex);
+        if (m_lumaPBO[0] || m_lumaPBO[1]) glDeleteBuffers(2, m_lumaPBO);
         if (m_vbo) glDeleteBuffers(1, &m_vbo);
         if (m_vao) glDeleteVertexArrays(1, &m_vao);
         if (m_glassProg) glDeleteProgram(m_glassProg);
         if (m_quadProg) glDeleteProgram(m_quadProg);
     }
-    m_snapFB = m_snapTex = m_vbo = m_vao = m_glassProg = m_quadProg = 0;
+    m_snapFB = m_snapTex = m_lumaFB = m_lumaTex = m_vbo = m_vao = m_glassProg = m_quadProg = 0;
+    m_lumaPBO[0] = m_lumaPBO[1] = 0;
+    m_lumaPboPrimed = m_lumaValid = false;
     m_snapW = m_snapH = 0;
 }
 
@@ -171,6 +181,7 @@ bool CLiquidGlassEngine::initQuadProgram() {
     if (!m_quadProg) return false;
     m_qTex = glGetUniformLocation(m_quadProg, "uTex");
     m_qAlpha = glGetUniformLocation(m_quadProg, "uAlpha");
+    m_qDarkInk = glGetUniformLocation(m_quadProg, "uDarkInk");
     return true;
 }
 
@@ -230,7 +241,118 @@ bool CLiquidGlassEngine::captureBackdrop(GLuint curFB, int fbW, int fbH) {
     glActiveTexture(GL_TEXTURE0);
     glBindTexture(GL_TEXTURE_2D, m_snapTex);
     glGenerateMipmap(GL_TEXTURE_2D);
+    captureLuma(curFB, fbW, fbH);
     return true;
+}
+
+void CLiquidGlassEngine::captureLuma(GLuint srcFB, int fbW, int fbH) {
+    if (!ensureInit() || fbW <= 0 || fbH <= 0) return;
+    if (!m_lumaFB) {
+        glGenTextures(1, &m_lumaTex);
+        glBindTexture(GL_TEXTURE_2D, m_lumaTex);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, kLumaW, kLumaH, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        glGenFramebuffers(1, &m_lumaFB);
+        glBindFramebuffer(GL_FRAMEBUFFER, m_lumaFB);
+        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, m_lumaTex, 0);
+        glGenBuffers(2, m_lumaPBO);
+        for (int i = 0; i < 2; ++i) {
+            glBindBuffer(GL_PIXEL_PACK_BUFFER, m_lumaPBO[i]);
+            glBufferData(GL_PIXEL_PACK_BUFFER, kLumaW * kLumaH * 4, nullptr, GL_STREAM_READ);
+        }
+        glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
+    }
+
+    GLStateGuard guard;
+    glDisable(GL_SCISSOR_TEST);
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, srcFB);
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, m_lumaFB);
+    glBlitFramebuffer(0, 0, fbW, fbH, 0, 0, kLumaW, kLumaH, GL_COLOR_BUFFER_BIT, GL_LINEAR);
+
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, m_lumaFB);
+    int cur = m_lumaPboIdx;
+    int prev = 1 - cur;
+
+    if (!m_lumaPboPrimed) {
+        uint8_t tmp[kLumaW * kLumaH * 4];
+        glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
+        glReadPixels(0, 0, kLumaW, kLumaH, GL_RGBA, GL_UNSIGNED_BYTE, tmp);
+        for (int i = 0; i < kLumaW * kLumaH; ++i) {
+            int lum = (54 * tmp[i * 4] + 183 * tmp[i * 4 + 1] + 19 * tmp[i * 4 + 2]) >> 8;
+            m_lumaGrid[i] = static_cast<uint8_t>(std::clamp(lum, 0, 255));
+        }
+        m_lumaValid = true;
+        m_lumaPboPrimed = true;
+    }
+
+    glBindBuffer(GL_PIXEL_PACK_BUFFER, m_lumaPBO[cur]);
+    glReadPixels(0, 0, kLumaW, kLumaH, GL_RGBA, GL_UNSIGNED_BYTE, 0);
+
+    glBindBuffer(GL_PIXEL_PACK_BUFFER, m_lumaPBO[prev]);
+    if (const auto* ptr = static_cast<const uint8_t*>(glMapBufferRange(GL_PIXEL_PACK_BUFFER, 0, kLumaW * kLumaH * 4, GL_MAP_READ_BIT))) {
+        for (int i = 0; i < kLumaW * kLumaH; ++i) {
+            int lum = (54 * ptr[i * 4] + 183 * ptr[i * 4 + 1] + 19 * ptr[i * 4 + 2]) >> 8;
+            m_lumaGrid[i] = static_cast<uint8_t>(std::clamp(lum, 0, 255));
+        }
+        glUnmapBuffer(GL_PIXEL_PACK_BUFFER);
+        m_lumaValid = true;
+    }
+    glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
+    m_lumaPboIdx = prev;
+}
+
+void CLiquidGlassEngine::beginAdaptiveFrame(float dt) {
+    m_adaptDt = std::clamp(dt, 0.001f, 0.05f);
+    m_adaptiveAnimating = false;
+}
+
+float CLiquidGlassEngine::sampleBackdropLuma(float x, float y, float w, float h, int fbW, int fbH) const {
+    if (!m_lumaValid || fbW <= 0 || fbH <= 0) return 0.2f;
+    int x0 = std::clamp(static_cast<int>((x / fbW) * kLumaW), 0, kLumaW - 1);
+    int x1 = std::clamp(static_cast<int>(((x + std::max(1.0f, w)) / fbW) * kLumaW), x0, kLumaW - 1);
+    int y0 = std::clamp(static_cast<int>((y / fbH) * kLumaH), 0, kLumaH - 1);
+    int y1 = std::clamp(static_cast<int>(((y + std::max(1.0f, h)) / fbH) * kLumaH), y0, kLumaH - 1);
+
+    uint32_t sum = 0;
+    uint32_t cnt = 0;
+    for (int gy = y0; gy <= y1; ++gy) {
+        const int row = gy * kLumaW;
+        for (int gx = x0; gx <= x1; ++gx) {
+            sum += m_lumaGrid[row + gx];
+            cnt++;
+        }
+    }
+    return cnt ? (static_cast<float>(sum) / (255.0f * static_cast<float>(cnt))) : 0.2f;
+}
+
+float CLiquidGlassEngine::adaptiveInk(const std::string& id, float x, float y, float w, float h, int fbW, int fbH,
+                                      std::array<float, 4> tintColor, float tintAmount) {
+    float rawLuma = sampleBackdropLuma(x, y, w, h, fbW, fbH);
+    float effLuma = rawLuma;
+    if (tintAmount > 0.001f) {
+        float tLuma = 0.2126f * tintColor[0] + 0.7152f * tintColor[1] + 0.0722f * tintColor[2];
+        float mixA = std::clamp(tintAmount * 0.42f, 0.0f, 0.85f);
+        effLuma = rawLuma * (1.0f - mixA) + tLuma * mixA + 0.04f;
+    }
+
+    auto& e = m_adaptiveInk[id];
+    if (!e.init) {
+        e.target = (effLuma > 0.52f) ? 1.0f : 0.0f;
+        e.cur = e.target;
+        e.init = true;
+        return e.cur;
+    }
+    if (e.target < 0.5f && effLuma > 0.56f) e.target = 1.0f;
+    else if (e.target > 0.5f && effLuma < 0.46f) e.target = 0.0f;
+
+    if (std::abs(e.target - e.cur) > 0.003f) {
+        e.cur += (e.target - e.cur) * (1.0f - std::exp(-14.0f * m_adaptDt));
+        m_adaptiveAnimating = true;
+    } else {
+        e.cur = e.target;
+    }
+    return e.cur;
 }
 
 bool CLiquidGlassEngine::beginFrame(int fbW, int fbH) {
@@ -361,7 +483,7 @@ void CLiquidGlassEngine::drawGlassCard(const SGlassParams& p, int fbW, int fbH) 
     glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
 }
 
-void CLiquidGlassEngine::drawTextureQuad(GLuint texID, float x, float y, float w, float h, int fbW, int fbH, float alpha) {
+void CLiquidGlassEngine::drawTextureQuad(GLuint texID, float x, float y, float w, float h, int fbW, int fbH, float alpha, float darkInk) {
     if (!m_quadProg || !texID || fbW <= 0 || fbH <= 0) return;
 
     const float x0 = (x / fbW) * 2.0f - 1.0f;
@@ -386,6 +508,7 @@ void CLiquidGlassEngine::drawTextureQuad(GLuint texID, float x, float y, float w
     glBindTexture(GL_TEXTURE_2D, texID);
     glUniform1i(m_qTex, 0);
     glUniform1f(m_qAlpha, alpha);
+    glUniform1f(m_qDarkInk, darkInk);
 
     glBindVertexArray(m_vao);
     glBindBuffer(GL_ARRAY_BUFFER, m_vbo);
