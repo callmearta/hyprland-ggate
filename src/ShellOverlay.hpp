@@ -6,13 +6,19 @@
 #include <hyprland/src/devices/IPointer.hpp>
 #include <hyprland/src/managers/eventLoop/EventLoopTimer.hpp>
 #include <chrono>
+#include <cstdint>
 #include <string>
+#include <unordered_map>
 #include <vector>
 #include "ShellConfig.hpp"
 #include "SettingsPanel.hpp"
 #include "NotifDaemon.hpp"
+#include "AppMenuDaemon.hpp"
 #include "NotifPanel.hpp"
 #include "DesktopWidgets.hpp"
+#include "LockScreen.hpp"
+#include "PowerMenu.hpp"
+#include "CaptureOverlay.hpp"
 
 struct SDockApp {
     std::string name;
@@ -56,15 +62,25 @@ class CShellOverlay {
     void toggleSettings();
     void toggleNotifPanel();
     void toggleWidgets();
+    void lockScreen();
+    void togglePowerMenu();
+    void openCapture(ECaptureStartMode mode);
+    void toggleRecord();
     void reloadConfig() { m_cfg.load(); }
     void closePopups();
     bool isAnimating() const;
+    bool isModalOpen() const { return m_lockScreen.isLocked() || m_powerMenu.isOpen() || m_capture.isOpen(); }
+    float lastDt() const { return m_lastDt; }
 
     SShellConfig m_cfg;
     CSettingsPanel m_settings;
     CNotifDaemon m_notifs;
+    CAppMenuDaemon m_appMenu;
     CNotifPanel m_notifPanel;
     CDesktopWidgets m_widgets;
+    CLockScreen m_lockScreen;
+    CPowerMenu m_powerMenu;
+    CCaptureOverlay m_capture;
     bool m_controlCenterOpen = false;
     std::string m_ccExpanded; // "", "net", "bt", "power", "display", "sound"
     std::string m_ccLastExpanded;
@@ -93,6 +109,13 @@ class CShellOverlay {
     std::vector<SRectHit> m_dockHits;
     std::vector<SRectHit> m_ccHits;
     std::vector<SRectHit> m_menuHits;
+    std::vector<SRectHit> m_submenuHits;
+    SAppMenuSnapshot m_cachedAppMenu;
+    std::vector<SAppTopMenu> m_activeMenus;
+    pid_t m_lastFocusPid = 0;
+    uint32_t m_lastFocusX11 = 0;
+    std::string m_lastFocusAppId;
+    int m_hoveredSubIdx = -1;
 
     Vector2D m_mousePos{-1000, -1000};
     int m_dragSlider = 0; // 0=none, 1=brightness, 2=volume
@@ -146,6 +169,9 @@ class CShellOverlay {
 
     void saveDockOrder() const;
     void activateDockItem(size_t idx, int button, PHLMONITOR mon);
+    float barFsBgFor(PHLMONITOR pMonitor) const;
+
+    std::unordered_map<int64_t, float> m_barFsBg;
 };
 
 __attribute__((visibility("hidden"))) extern CShellOverlay g_shellOverlay;

@@ -3,7 +3,15 @@ set -uo pipefail
 
 CONF="$HOME/.config/goldengate/settings.conf"
 STATE_DIR="$HOME/.local/state/hyprland-ggate"
+CACHE_DIR="$HOME/.cache/goldengate"
 BG_PID_FILE="$STATE_DIR/bg.pid"
+BOOT_MODE=false
+
+if [ "${1:-}" = "--boot" ]; then
+    BOOT_MODE=true
+    shift
+fi
+
 FILE="${1:-}"
 
 if [ "$FILE" = "--pick" ]; then
@@ -16,13 +24,16 @@ fi
 
 [ -f "$FILE" ] || exit 1
 
-mkdir -p "$(dirname "$CONF")" "$STATE_DIR"
-if [ -f "$CONF" ] && grep -q '^wallpaperPath=' "$CONF"; then
-    grep -v '^wallpaperPath=' "$CONF" > "$CONF.tmp"
-    printf 'wallpaperPath=%s\n' "$FILE" >> "$CONF.tmp"
-    mv -f "$CONF.tmp" "$CONF"
-else
-    printf 'wallpaperPath=%s\n' "$FILE" >> "$CONF"
+mkdir -p "$(dirname "$CONF")" "$STATE_DIR" "$CACHE_DIR"
+
+if [ "$BOOT_MODE" = false ]; then
+    if [ -f "$CONF" ] && grep -q '^wallpaperPath=' "$CONF"; then
+        grep -v '^wallpaperPath=' "$CONF" > "$CONF.tmp"
+        printf 'wallpaperPath=%s\n' "$FILE" >> "$CONF.tmp"
+        mv -f "$CONF.tmp" "$CONF"
+    else
+        printf 'wallpaperPath=%s\n' "$FILE" >> "$CONF"
+    fi
 fi
 
 OLD_PID=""
@@ -34,23 +45,44 @@ NEW_PID=""
 
 case "$EXT_LOW" in
     mp4|webm|mov|mkv|avi|m4v)
+        KEY=$(printf '%s' "$FILE" | sha256sum | cut -c1-16)
+        POSTER="$CACHE_DIR/poster-${KEY}.jpg"
+        if [ ! -s "$POSTER" ] && command -v ffmpeg >/dev/null 2>&1; then
+            ffmpeg -y -loglevel error -i "$FILE" -vframes 1 -q:v 2 "$POSTER" 2>/dev/null || true
+        fi
+        if [ -s "$POSTER" ]; then
+            cp -f "$POSTER" "$CACHE_DIR/current-wallpaper.jpg" 2>/dev/null || true
+            printf '%s\n' "$POSTER" > "$CACHE_DIR/current-wallpaper-path"
+        fi
+        SWAY_PID=""
+        if [ "$BOOT_MODE" = true ] && [ -s "$POSTER" ] && command -v swaybg >/dev/null 2>&1; then
+            setsid -f swaybg -i "$POSTER" -m fill >/dev/null 2>&1 &
+            SWAY_PID=$!
+        fi
         if command -v mpvpaper >/dev/null 2>&1; then
-            mpvpaper -p -f -o "no-audio loop panscan=1.0 hwdec=auto" '*' "$FILE" >/dev/null 2>&1 &
+            setsid -f mpvpaper -p -f -o "no-audio loop panscan=1.0 hwdec=auto-safe vo=gpu" '*' "$FILE" >/dev/null 2>&1 &
             NEW_PID=$!
-            sleep 0.35
+        fi
+        if [ -n "$SWAY_PID" ]; then
+            (sleep 1.4; kill "$SWAY_PID" 2>/dev/null || true) >/dev/null 2>&1 &
         fi
         ;;
     *)
+        printf '%s\n' "$FILE" > "$CACHE_DIR/current-wallpaper-path"
+        ln -sf "$FILE" "$CACHE_DIR/current-wallpaper.jpg" 2>/dev/null || true
         if command -v swaybg >/dev/null 2>&1; then
             setsid -f swaybg -i "$FILE" -m fill >/dev/null 2>&1 &
             NEW_PID=$!
-            sleep 0.25
         fi
         ;;
 esac
 
 [ -n "$NEW_PID" ] && printf '%s\n' "$NEW_PID" > "$BG_PID_FILE"
-[ -n "$OLD_PID" ] && [ "$OLD_PID" != "$NEW_PID" ] && kill "$OLD_PID" 2>/dev/null || true
+if [ "$BOOT_MODE" = false ] && [ -n "$OLD_PID" ] && [ "$OLD_PID" != "$NEW_PID" ]; then
+    (sleep 0.25; kill "$OLD_PID" 2>/dev/null || true) >/dev/null 2>&1 &
+fi
 
-hyprctl dispatch goldengate:reload_config >/dev/null 2>&1 || \
-    hyprctl dispatch 'function() if hl.plugin.goldengate then hl.plugin.goldengate.reload_config() end end' >/dev/null 2>&1 || true
+if [ "$BOOT_MODE" = false ]; then
+    hyprctl dispatch 'function() if hl.plugin.goldengate then hl.plugin.goldengate.reload_config() end end' >/dev/null 2>&1 || \
+        hyprctl dispatch goldengate:reload_config >/dev/null 2>&1 || true
+fi

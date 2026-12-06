@@ -5,7 +5,10 @@ CLiquidGlassEngine g_glassEngine;
 #include <EGL/egl.h>
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <string>
 
 namespace {
@@ -22,6 +25,7 @@ struct GLStateGuard {
     GLint prevBlendSrcRGB = 0, prevBlendDstRGB = 0, prevBlendSrcA = 0, prevBlendDstA = 0;
     GLboolean prevScissor = GL_FALSE;
     GLint prevViewport[4] = {};
+    GLint prevScissorBox[4] = {};
 
     GLStateGuard() {
         glGetIntegerv(GL_CURRENT_PROGRAM, &prevProg);
@@ -39,10 +43,12 @@ struct GLStateGuard {
         glGetIntegerv(GL_BLEND_DST_ALPHA, &prevBlendDstA);
         prevScissor = glIsEnabled(GL_SCISSOR_TEST);
         glGetIntegerv(GL_VIEWPORT, prevViewport);
+        glGetIntegerv(GL_SCISSOR_BOX, prevScissorBox);
     }
 
     ~GLStateGuard() {
         glViewport(prevViewport[0], prevViewport[1], prevViewport[2], prevViewport[3]);
+        glScissor(prevScissorBox[0], prevScissorBox[1], prevScissorBox[2], prevScissorBox[3]);
         if (prevScissor) glEnable(GL_SCISSOR_TEST);
         else glDisable(GL_SCISSOR_TEST);
         glBlendFuncSeparate(prevBlendSrcRGB, prevBlendDstRGB, prevBlendSrcA, prevBlendDstA);
@@ -83,6 +89,7 @@ GLuint linkProgram(const char* vsSrc, const char* fsSrc) {
     GLuint prog = glCreateProgram();
     glAttachShader(prog, vs);
     glAttachShader(prog, fs);
+    glProgramParameteri(prog, GL_PROGRAM_BINARY_RETRIEVABLE_HINT, GL_TRUE);
     glLinkProgram(prog);
     glDeleteShader(vs);
     glDeleteShader(fs);
@@ -91,6 +98,78 @@ GLuint linkProgram(const char* vsSrc, const char* fsSrc) {
     if (!ok) {
         glDeleteProgram(prog);
         return 0;
+    }
+    return prog;
+}
+
+uint64_t fnv1a64(const std::string& s) {
+    uint64_t h = 14695981039346656037ULL;
+    for (unsigned char c : s) {
+        h ^= c;
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+GLuint linkProgramCached(const char* name, const char* vsSrc, const char* fsSrc) {
+    GLint numFormats = 0;
+    glGetIntegerv(GL_NUM_PROGRAM_BINARY_FORMATS, &numFormats);
+    const char* home = std::getenv("HOME");
+    std::string cachePath;
+    if (numFormats > 0 && home && *home) {
+        const char* ren = reinterpret_cast<const char*>(glGetString(GL_RENDERER));
+        const char* ver = reinterpret_cast<const char*>(glGetString(GL_VERSION));
+        std::string keyStr = std::string(vsSrc) + "\n" + fsSrc + "\n" + (ren ? ren : "") + "\n" + (ver ? ver : "");
+        char hex[32];
+        std::snprintf(hex, sizeof(hex), "%016llx", static_cast<unsigned long long>(fnv1a64(keyStr)));
+        std::string dir = std::string(home) + "/.cache/goldengate/shaders";
+        std::error_code ec;
+        std::filesystem::create_directories(dir, ec);
+        cachePath = dir + "/" + name + "-" + hex + ".bin";
+
+        std::ifstream in(cachePath, std::ios::binary);
+        if (in.is_open()) {
+            uint32_t fmt = 0, len = 0;
+            if (in.read(reinterpret_cast<char*>(&fmt), sizeof(fmt)) &&
+                in.read(reinterpret_cast<char*>(&len), sizeof(len)) &&
+                len > 0 && len < 16 * 1024 * 1024) {
+                std::vector<uint8_t> bin(len);
+                if (in.read(reinterpret_cast<char*>(bin.data()), len)) {
+                    GLuint prog = glCreateProgram();
+                    glProgramBinary(prog, static_cast<GLenum>(fmt), bin.data(), static_cast<GLsizei>(len));
+                    GLint ok = 0;
+                    glGetProgramiv(prog, GL_LINK_STATUS, &ok);
+                    if (ok) return prog;
+                    glDeleteProgram(prog);
+                }
+            }
+        }
+    }
+
+    GLuint prog = linkProgram(vsSrc, fsSrc);
+    if (prog && !cachePath.empty()) {
+        GLint binLen = 0;
+        glGetProgramiv(prog, GL_PROGRAM_BINARY_LENGTH, &binLen);
+        if (binLen > 0 && binLen < 16 * 1024 * 1024) {
+            std::vector<uint8_t> bin(static_cast<size_t>(binLen));
+            GLenum fmt = 0;
+            GLsizei outLen = 0;
+            glGetProgramBinary(prog, binLen, &outLen, &fmt, bin.data());
+            if (outLen > 0) {
+                std::string tmpPath = cachePath + ".tmp";
+                std::ofstream out(tmpPath, std::ios::binary);
+                if (out.is_open()) {
+                    uint32_t f32 = static_cast<uint32_t>(fmt);
+                    uint32_t l32 = static_cast<uint32_t>(outLen);
+                    out.write(reinterpret_cast<const char*>(&f32), sizeof(f32));
+                    out.write(reinterpret_cast<const char*>(&l32), sizeof(l32));
+                    out.write(reinterpret_cast<const char*>(bin.data()), outLen);
+                    out.close();
+                    std::error_code ec;
+                    std::filesystem::rename(tmpPath, cachePath, ec);
+                }
+            }
+        }
     }
     return prog;
 }
@@ -120,6 +199,9 @@ void CLiquidGlassEngine::destroy() {
     if (eglGetCurrentContext() != EGL_NO_CONTEXT) {
         if (m_snapFB) glDeleteFramebuffers(1, &m_snapFB);
         if (m_snapTex) glDeleteTextures(1, &m_snapTex);
+        if (m_frozenFB) glDeleteFramebuffers(1, &m_frozenFB);
+        if (m_frozenTex) glDeleteTextures(1, &m_frozenTex);
+        if (m_whiteTex) glDeleteTextures(1, &m_whiteTex);
         if (m_lumaFB) glDeleteFramebuffers(1, &m_lumaFB);
         if (m_lumaTex) glDeleteTextures(1, &m_lumaTex);
         if (m_lumaPBO[0] || m_lumaPBO[1]) glDeleteBuffers(2, m_lumaPBO);
@@ -128,14 +210,14 @@ void CLiquidGlassEngine::destroy() {
         if (m_glassProg) glDeleteProgram(m_glassProg);
         if (m_quadProg) glDeleteProgram(m_quadProg);
     }
-    m_snapFB = m_snapTex = m_lumaFB = m_lumaTex = m_vbo = m_vao = m_glassProg = m_quadProg = 0;
+    m_snapFB = m_snapTex = m_frozenFB = m_frozenTex = m_whiteTex = m_lumaFB = m_lumaTex = m_vbo = m_vao = m_glassProg = m_quadProg = 0;
     m_lumaPBO[0] = m_lumaPBO[1] = 0;
     m_lumaPboPrimed = m_lumaValid = false;
-    m_snapW = m_snapH = 0;
+    m_snapW = m_snapH = m_frozenW = m_frozenH = 0;
 }
 
 bool CLiquidGlassEngine::initGlassProgram() {
-    m_glassProg = linkProgram(kLiquidGlassVertSrc, kLiquidGlassFragSrc);
+    m_glassProg = linkProgramCached("liquid_glass", kLiquidGlassVertSrc, kLiquidGlassFragSrc);
     if (!m_glassProg) return false;
 
     m_u.qt_Opacity   = glGetUniformLocation(m_glassProg, "qt_Opacity");
@@ -177,7 +259,7 @@ bool CLiquidGlassEngine::initGlassProgram() {
 }
 
 bool CLiquidGlassEngine::initQuadProgram() {
-    m_quadProg = linkProgram(kLiquidGlassVertSrc, kQuadFragSrc);
+    m_quadProg = linkProgramCached("quad", kLiquidGlassVertSrc, kQuadFragSrc);
     if (!m_quadProg) return false;
     m_qTex = glGetUniformLocation(m_quadProg, "uTex");
     m_qAlpha = glGetUniformLocation(m_quadProg, "uAlpha");
@@ -228,7 +310,7 @@ bool CLiquidGlassEngine::ensureSnapshotFB(int w, int h) {
     return glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE;
 }
 
-bool CLiquidGlassEngine::captureBackdrop(GLuint curFB, int fbW, int fbH) {
+bool CLiquidGlassEngine::captureBackdrop(GLuint curFB, int fbW, int fbH, bool withLuma) {
     if (!ensureInit()) return false;
     GLStateGuard guard;
     if (!ensureSnapshotFB(fbW, fbH)) return false;
@@ -241,7 +323,42 @@ bool CLiquidGlassEngine::captureBackdrop(GLuint curFB, int fbW, int fbH) {
     glActiveTexture(GL_TEXTURE0);
     glBindTexture(GL_TEXTURE_2D, m_snapTex);
     glGenerateMipmap(GL_TEXTURE_2D);
-    captureLuma(curFB, fbW, fbH);
+    if (withLuma) captureLuma(curFB, fbW, fbH);
+    return true;
+}
+
+bool CLiquidGlassEngine::captureFrozenFrame(GLuint curFB, int fbW, int fbH, std::vector<uint8_t>* outRgba) {
+    if (!ensureInit() || fbW <= 0 || fbH <= 0) return false;
+    GLStateGuard guard;
+    if (!m_frozenFB || !m_frozenTex || m_frozenW != fbW || m_frozenH != fbH) {
+        if (m_frozenFB) glDeleteFramebuffers(1, &m_frozenFB);
+        if (m_frozenTex) glDeleteTextures(1, &m_frozenTex);
+        glGenTextures(1, &m_frozenTex);
+        glBindTexture(GL_TEXTURE_2D, m_frozenTex);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, fbW, fbH, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+        glGenFramebuffers(1, &m_frozenFB);
+        glBindFramebuffer(GL_FRAMEBUFFER, m_frozenFB);
+        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, m_frozenTex, 0);
+        m_frozenW = fbW;
+        m_frozenH = fbH;
+        if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) return false;
+    }
+
+    glDisable(GL_SCISSOR_TEST);
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, curFB);
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, m_frozenFB);
+    glBlitFramebuffer(0, 0, fbW, fbH, 0, 0, fbW, fbH, GL_COLOR_BUFFER_BIT, GL_LINEAR);
+
+    if (outRgba) {
+        outRgba->resize(static_cast<size_t>(fbW) * fbH * 4);
+        glBindFramebuffer(GL_READ_FRAMEBUFFER, m_frozenFB);
+        glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
+        glReadPixels(0, 0, fbW, fbH, GL_RGBA, GL_UNSIGNED_BYTE, outRgba->data());
+    }
     return true;
 }
 
@@ -373,7 +490,9 @@ bool CLiquidGlassEngine::beginFrame(int fbW, int fbH) {
     glGetIntegerv(GL_BLEND_DST_ALPHA, &s.prevBlendDstA);
     s.prevScissor = glIsEnabled(GL_SCISSOR_TEST);
     glGetIntegerv(GL_VIEWPORT, s.prevViewport);
+    glGetIntegerv(GL_SCISSOR_BOX, s.prevScissorBox);
     s.active = true;
+    m_clipActive = false;
 
     glDisable(GL_SCISSOR_TEST);
     glEnable(GL_BLEND);
@@ -388,7 +507,9 @@ void CLiquidGlassEngine::endFrame() {
     auto& s = m_frameState;
     if (!s.active) return;
     s.active = false;
+    m_clipActive = false;
     glViewport(s.prevViewport[0], s.prevViewport[1], s.prevViewport[2], s.prevViewport[3]);
+    glScissor(s.prevScissorBox[0], s.prevScissorBox[1], s.prevScissorBox[2], s.prevScissorBox[3]);
     if (s.prevScissor) glEnable(GL_SCISSOR_TEST);
     else glDisable(GL_SCISSOR_TEST);
     glBlendFuncSeparate(s.prevBlendSrcRGB, s.prevBlendDstRGB, s.prevBlendSrcA, s.prevBlendDstA);
@@ -402,6 +523,23 @@ void CLiquidGlassEngine::endFrame() {
     glBindBuffer(GL_ARRAY_BUFFER, s.prevVBO);
     glBindVertexArray(s.prevVAO);
     glUseProgram(s.prevProg);
+}
+
+void CLiquidGlassEngine::pushClip(int x, int y, int w, int h) {
+    m_clipBox[0] = x;
+    m_clipBox[1] = y;
+    m_clipBox[2] = std::max(0, w);
+    m_clipBox[3] = std::max(0, h);
+    m_clipActive = true;
+    glEnable(GL_SCISSOR_TEST);
+    glScissor(m_clipBox[0], m_clipBox[1], m_clipBox[2], m_clipBox[3]);
+}
+
+void CLiquidGlassEngine::popClip() {
+    m_clipActive = false;
+    glDisable(GL_SCISSOR_TEST);
+    glScissor(m_frameState.prevScissorBox[0], m_frameState.prevScissorBox[1],
+              m_frameState.prevScissorBox[2], m_frameState.prevScissorBox[3]);
 }
 
 void CLiquidGlassEngine::drawGlassCard(const SGlassParams& p, int fbW, int fbH) {
@@ -425,7 +563,12 @@ void CLiquidGlassEngine::drawGlassCard(const SGlassParams& p, int fbW, int fbH) 
         x1, y1, 1.0f, 1.0f,
     };
 
-    glDisable(GL_SCISSOR_TEST);
+    if (m_clipActive) {
+        glEnable(GL_SCISSOR_TEST);
+        glScissor(m_clipBox[0], m_clipBox[1], m_clipBox[2], m_clipBox[3]);
+    } else {
+        glDisable(GL_SCISSOR_TEST);
+    }
     glEnable(GL_BLEND);
     glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
     glViewport(0, 0, fbW, fbH);
@@ -498,7 +641,12 @@ void CLiquidGlassEngine::drawTextureQuad(GLuint texID, float x, float y, float w
         x1, y1, 1.0f, 1.0f,
     };
 
-    glDisable(GL_SCISSOR_TEST);
+    if (m_clipActive) {
+        glEnable(GL_SCISSOR_TEST);
+        glScissor(m_clipBox[0], m_clipBox[1], m_clipBox[2], m_clipBox[3]);
+    } else {
+        glDisable(GL_SCISSOR_TEST);
+    }
     glEnable(GL_BLEND);
     glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
     glViewport(0, 0, fbW, fbH);
@@ -514,4 +662,63 @@ void CLiquidGlassEngine::drawTextureQuad(GLuint texID, float x, float y, float w
     glBindBuffer(GL_ARRAY_BUFFER, m_vbo);
     glBufferSubData(GL_ARRAY_BUFFER, 0, sizeof(verts), verts);
     glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+}
+
+void CLiquidGlassEngine::drawTextureQuadUV(GLuint texID, float x, float y, float w, float h, float u0, float v0, float u1, float v1, int fbW, int fbH, float alpha) {
+    if (!m_quadProg || !texID || fbW <= 0 || fbH <= 0) return;
+
+    const float x0 = (x / fbW) * 2.0f - 1.0f;
+    const float x1 = ((x + w) / fbW) * 2.0f - 1.0f;
+    const float y0 = (y / fbH) * 2.0f - 1.0f;
+    const float y1 = ((y + h) / fbH) * 2.0f - 1.0f;
+
+    const float verts[16] = {
+        x0, y0, u0, v0,
+        x0, y1, u0, v1,
+        x1, y0, u1, v0,
+        x1, y1, u1, v1,
+    };
+
+    if (m_clipActive) {
+        glEnable(GL_SCISSOR_TEST);
+        glScissor(m_clipBox[0], m_clipBox[1], m_clipBox[2], m_clipBox[3]);
+    } else {
+        glDisable(GL_SCISSOR_TEST);
+    }
+    glEnable(GL_BLEND);
+    glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+    glViewport(0, 0, fbW, fbH);
+
+    glUseProgram(m_quadProg);
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_2D, texID);
+    glUniform1i(m_qTex, 0);
+    glUniform1f(m_qAlpha, alpha);
+    glUniform1f(m_qDarkInk, 0.0f);
+
+    glBindVertexArray(m_vao);
+    glBindBuffer(GL_ARRAY_BUFFER, m_vbo);
+    glBufferSubData(GL_ARRAY_BUFFER, 0, sizeof(verts), verts);
+    glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+}
+
+void CLiquidGlassEngine::drawSolidRect(float x, float y, float w, float h, float r, float g, float b, float a, int fbW, int fbH) {
+    if (!m_quadProg || fbW <= 0 || fbH <= 0 || w <= 0.f || h <= 0.f || a <= 0.001f) return;
+    if (!m_whiteTex) {
+        const uint8_t px[4] = {255, 255, 255, 255};
+        glGenTextures(1, &m_whiteTex);
+        glBindTexture(GL_TEXTURE_2D, m_whiteTex);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, px);
+    }
+    const uint8_t pm[4] = {
+        static_cast<uint8_t>(std::clamp(r * a * 255.0f, 0.0f, 255.0f)),
+        static_cast<uint8_t>(std::clamp(g * a * 255.0f, 0.0f, 255.0f)),
+        static_cast<uint8_t>(std::clamp(b * a * 255.0f, 0.0f, 255.0f)),
+        static_cast<uint8_t>(std::clamp(a * 255.0f, 0.0f, 255.0f))
+    };
+    glBindTexture(GL_TEXTURE_2D, m_whiteTex);
+    glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, pm);
+    drawTextureQuadUV(m_whiteTex, x, y, w, h, 0.0f, 0.0f, 1.0f, 1.0f, fbW, fbH, 1.0f);
 }

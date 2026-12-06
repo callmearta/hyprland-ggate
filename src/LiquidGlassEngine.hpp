@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <string>
 #include <unordered_map>
+#include <vector>
 
 struct SGlassParams {
     float x = 0.f;
@@ -40,7 +41,11 @@ class CLiquidGlassEngine {
     void destroy();
 
     // Captures current bound framebuffer into m_snapTex with mipmaps.
-    bool captureBackdrop(GLuint curFB, int fbW, int fbH);
+    bool captureBackdrop(GLuint curFB, int fbW, int fbH, bool withLuma = true);
+
+    // Captures current bound framebuffer into dedicated m_frozenTex (and optional CPU RGBA8 buffer).
+    bool captureFrozenFrame(GLuint curFB, int fbW, int fbH, std::vector<uint8_t>* outRgba = nullptr);
+    GLuint frozenTex() const { return m_frozenTex; }
 
     // Captures downsampled 64x36 luminance grid from srcFB via double-buffered PBO.
     void captureLuma(GLuint srcFB, int fbW, int fbH);
@@ -56,11 +61,16 @@ class CLiquidGlassEngine {
     bool beginFrame(int fbW, int fbH);
     void endFrame();
 
+    void pushClip(int x, int y, int w, int h);
+    void popClip();
+
     // Draws a Liquid Glass card at logical/pixel coordinates (x, y, w, h) in top-left origin.
     void drawGlassCard(const SGlassParams& p, int fbW, int fbH);
 
     // Draws a premultiplied RGBA texture quad at (x, y, w, h) in top-left origin.
     void drawTextureQuad(GLuint texID, float x, float y, float w, float h, int fbW, int fbH, float alpha = 1.0f, float darkInk = 0.0f);
+    void drawTextureQuadUV(GLuint texID, float x, float y, float w, float h, float u0, float v0, float u1, float v1, int fbW, int fbH, float alpha = 1.0f);
+    void drawSolidRect(float x, float y, float w, float h, float r, float g, float b, float a, int fbW, int fbH);
 
     bool m_flipBackdropY = false;
 
@@ -78,6 +88,12 @@ class CLiquidGlassEngine {
     GLuint m_snapTex = 0;
     int m_snapW = 0;
     int m_snapH = 0;
+
+    GLuint m_frozenFB = 0;
+    GLuint m_frozenTex = 0;
+    int m_frozenW = 0;
+    int m_frozenH = 0;
+    GLuint m_whiteTex = 0;
 
     // Cached uniform locations for liquid_glass
     struct {
@@ -124,7 +140,11 @@ class CLiquidGlassEngine {
         GLboolean prevBlend = GL_FALSE, prevScissor = GL_FALSE;
         GLint prevBlendSrcRGB = 0, prevBlendDstRGB = 0, prevBlendSrcA = 0, prevBlendDstA = 0;
         GLint prevViewport[4] = {};
+        GLint prevScissorBox[4] = {};
     } m_frameState;
+
+    bool m_clipActive = false;
+    GLint m_clipBox[4] = {};
 };
 
 __attribute__((visibility("hidden"))) extern CLiquidGlassEngine g_glassEngine;

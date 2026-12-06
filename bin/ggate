@@ -34,16 +34,42 @@ stop_bg() {
     fi
 }
 
+stop_serpantinum() {
+    local rt="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/serpantinum"
+    if [ -f "$rt/serp-shell.pid" ]; then
+        local spid
+        spid=$(cat "$rt/serp-shell.pid" 2>/dev/null || true)
+        [ -n "$spid" ] && kill -TERM "$spid" 2>/dev/null || true
+    fi
+    pkill -TERM -f "[s]erp-shell-start" 2>/dev/null || true
+    sleep 0.4
+    pkill -TERM -f "[s]erpantinumd|[s]erpantinum-core|[s]erpantinum-audio|[q]uickshell.*serpantinum" 2>/dev/null || true
+    local i=0
+    while [ "$i" -lt 10 ]; do
+        pgrep -f "[s]erp-shell-start|[s]erpantinumd|[q]uickshell.*serpantinum" >/dev/null 2>&1 || break
+        sleep 0.2
+        i=$((i + 1))
+    done
+    pkill -KILL -f "[s]erp-shell-start|[s]erpantinumd|[s]erpantinum-core|[s]erpantinum-audio|[q]uickshell.*serpantinum" 2>/dev/null || true
+    rm -f "$rt/serp-shell.pid" 2>/dev/null || true
+}
+
 unload_plugin() {
     if ! hyprctl plugin list 2>/dev/null | grep -q "goldengate"; then
         return 0
     fi
+    hyprctl plugin unload "$BUILD_SO" >/dev/null 2>&1 || true
     if [ -f "$STATE_FILE" ]; then
         local cur
         cur=$(cat "$STATE_FILE")
         [ -n "$cur" ] && hyprctl plugin unload "$cur" >/dev/null 2>&1 || true
     fi
-    for p in "$PLUGIN_DIR"/goldengate-*.so; do
+    if [ -f "$HOME/.local/lib/hyprland/.goldengate-loaded" ]; then
+        local leg
+        leg=$(cat "$HOME/.local/lib/hyprland/.goldengate-loaded")
+        [ -n "$leg" ] && hyprctl plugin unload "$leg" >/dev/null 2>&1 || true
+    fi
+    for p in "$PLUGIN_DIR"/goldengate-*.so "$HOME/.local/lib/hyprland"/goldengate*.so; do
         [ -e "$p" ] && hyprctl plugin unload "$p" >/dev/null 2>&1 || true
     done
     if hyprctl plugin list 2>/dev/null | grep -q "goldengate"; then
@@ -68,53 +94,127 @@ install_and_load() {
 
 apply_wallpaper() {
     local wp=""
+    local boot_flag="${1:-}"
     if [ -f "$HOME/.config/goldengate/settings.conf" ]; then
         wp=$(grep '^wallpaperPath=' "$HOME/.config/goldengate/settings.conf" 2>/dev/null | head -n1 | cut -d= -f2- || true)
     fi
     if [ -n "$wp" ] && [ -f "$wp" ]; then
-        "$HOME/.local/bin/goldengate-set-bg" "$wp"
+        "$HOME/.local/bin/goldengate-set-bg" ${boot_flag:+"$boot_flag"} "$wp"
     elif [ -f "$WALLPAPER" ]; then
-        "$HOME/.local/bin/goldengate-set-bg" "$WALLPAPER"
+        "$HOME/.local/bin/goldengate-set-bg" ${boot_flag:+"$boot_flag"} "$WALLPAPER"
     fi
+}
+
+clean_hypr_main() {
+    local f="$1"
+    [ -f "$f" ] || return 0
+    grep -vF -- "$MARKER" "$f" | grep -vF -- "$CONF_MARKER" | grep -vF -- "-- GOLDENGATE" > "$f.tmp" && mv "$f.tmp" "$f"
+}
+
+set_ini_layout() {
+    local ini="$1"
+    local val="$2"
+    [ -f "$ini" ] || return 0
+    if grep -q '^gtk-decoration-layout=' "$ini"; then
+        sed -i "s|^gtk-decoration-layout=.*|gtk-decoration-layout=${val}|" "$ini"
+    elif grep -q '^\[Settings\]' "$ini"; then
+        sed -i "/^\[Settings\]/a gtk-decoration-layout=${val}" "$ini"
+    fi
+}
+
+apply_window_chrome() {
+    local bdir="$STATE_DIR/chrome-backup"
+    mkdir -p "$bdir"
+    if command -v gsettings >/dev/null 2>&1; then
+        if [ ! -f "$bdir/button-layout" ]; then
+            gsettings get org.gnome.desktop.wm.preferences button-layout > "$bdir/button-layout" 2>/dev/null || true
+        fi
+        gsettings set org.gnome.desktop.wm.preferences button-layout ':' >/dev/null 2>&1 || true
+    fi
+    local ini tag
+    for tag in gtk-3.0:gtk3-layout gtk-4.0:gtk4-layout; do
+        ini="$HOME/.config/${tag%%:*}/settings.ini"
+        tag="${tag##*:}"
+        if [ -f "$ini" ]; then
+            if [ ! -f "$bdir/$tag" ]; then
+                local cur
+                cur=$(grep '^gtk-decoration-layout=' "$ini" 2>/dev/null | head -n1 | cut -d= -f2- || true)
+                printf '%s\n' "${cur:-NONE}" > "$bdir/$tag"
+            fi
+            set_ini_layout "$ini" ":"
+        fi
+    done
+}
+
+restore_window_chrome() {
+    local bdir="$STATE_DIR/chrome-backup"
+    [ -d "$bdir" ] || return 0
+    if command -v gsettings >/dev/null 2>&1 && [ -f "$bdir/button-layout" ]; then
+        local orig
+        orig=$(cat "$bdir/button-layout" 2>/dev/null || true)
+        [ -n "$orig" ] && gsettings set org.gnome.desktop.wm.preferences button-layout "$orig" >/dev/null 2>&1 || true
+    fi
+    local ini tag orig_ini
+    for tag in gtk-3.0:gtk3-layout gtk-4.0:gtk4-layout; do
+        ini="$HOME/.config/${tag%%:*}/settings.ini"
+        tag="${tag##*:}"
+        if [ -f "$ini" ] && [ -f "$bdir/$tag" ]; then
+            orig_ini=$(cat "$bdir/$tag" 2>/dev/null || true)
+            if [ "$orig_ini" = "NONE" ]; then
+                sed -i '/^gtk-decoration-layout=/d' "$ini"
+            elif [ -n "$orig_ini" ]; then
+                set_ini_layout "$ini" "$orig_ini"
+            fi
+        fi
+    done
+    rm -rf "$bdir"
 }
 
 case "${1:-status}" in
     on)
+        stop_serpantinum
         unload_plugin
         local_main=$(detect_hypr_main)
         mkdir -p "$(dirname "$local_main")" "$HOME/.config/goldengate"
+        clean_hypr_main "$local_main"
         if [ "${local_main##*.}" = "lua" ]; then
-            if ! grep -qF "$MARKER" "$local_main" 2>/dev/null; then
-                printf '\nrequire("config/hyprland-ggate") %s\n' "$MARKER" >> "$local_main"
-            fi
+            printf '\nrequire("config/hyprland-ggate") %s\n' "$MARKER" >> "$local_main"
         else
-            if ! grep -qF "$CONF_MARKER" "$local_main" 2>/dev/null; then
-                printf '\nsource = ~/.config/hypr/hyprland-ggate.conf %s\n' "$CONF_MARKER" >> "$local_main"
-            fi
+            printf '\nsource = ~/.config/hypr/hyprland-ggate.conf %s\n' "$CONF_MARKER" >> "$local_main"
         fi
-        hyprctl reload >/dev/null 2>&1 || true
-        apply_wallpaper
         touch "$HOME/.config/goldengate/autostart"
-        install_and_load
+        apply_window_chrome
+        hyprctl reload >/dev/null 2>&1 || true
+        apply_wallpaper --boot
+        if ! hyprctl plugin list 2>/dev/null | grep -q "goldengate"; then
+            install_and_load
+        fi
         info "Golden Gate 27 shell active (autostart enabled)"
         ;;
     boot)
         [ -f "$HOME/.config/goldengate/autostart" ] || exit 0
-        apply_wallpaper
-        install_and_load
+        apply_wallpaper --boot
+        if ! hyprctl plugin list 2>/dev/null | grep -q "goldengate"; then
+            install_and_load
+        fi
+        ;;
+    boot-bg)
+        [ -f "$HOME/.config/goldengate/autostart" ] || exit 0
+        apply_wallpaper --boot
         ;;
     off)
         rm -f "$HOME/.config/goldengate/autostart"
+        restore_window_chrome
         unload_plugin
         stop_bg
         local_main=$(detect_hypr_main)
-        if [ -f "$local_main" ]; then
-            grep -vF "$MARKER" "$local_main" | grep -vF "$CONF_MARKER" > "$local_main.tmp" && mv "$local_main.tmp" "$local_main"
-        fi
+        clean_hypr_main "$local_main"
         hyprctl reload >/dev/null 2>&1 || true
         info "Golden Gate 27 shell disabled (your original Hyprland config is intact)"
         ;;
     reload)
+        stop_serpantinum
+        apply_window_chrome
         unload_plugin
         install_and_load
         info "Reloaded Golden Gate 27"
@@ -131,6 +231,38 @@ case "${1:-status}" in
         hyprctl dispatch goldengate:widgets >/dev/null 2>&1 || \
             hyprctl dispatch 'function() if hl.plugin.goldengate then hl.plugin.goldengate.widgets() end end'
         ;;
+    lock)
+        hyprctl dispatch 'function() if hl.plugin.goldengate then hl.plugin.goldengate.lock() end end' >/dev/null 2>&1 || \
+            hyprctl dispatch goldengate:lock >/dev/null 2>&1
+        ;;
+    power)
+        hyprctl dispatch 'function() if hl.plugin.goldengate then hl.plugin.goldengate.powermenu() end end' >/dev/null 2>&1 || \
+            hyprctl dispatch goldengate:powermenu >/dev/null 2>&1
+        ;;
+    screenshot)
+        if [ "${2:-}" = "--full" ]; then
+            shift
+            exec "$HOME/.local/bin/goldengate-capture" "$@"
+        elif [ "${2:-}" = "--edit" ]; then
+            hyprctl dispatch 'function() if hl.plugin.goldengate then hl.plugin.goldengate.screenshot("edit") end end' >/dev/null 2>&1 || \
+                hyprctl dispatch goldengate:screenshot edit >/dev/null 2>&1
+        else
+            hyprctl dispatch 'function() if hl.plugin.goldengate then hl.plugin.goldengate.screenshot() end end' >/dev/null 2>&1 || \
+                hyprctl dispatch goldengate:screenshot >/dev/null 2>&1
+        fi
+        ;;
+    record)
+        hyprctl dispatch 'function() if hl.plugin.goldengate then hl.plugin.goldengate.record() end end' >/dev/null 2>&1 || \
+            hyprctl dispatch goldengate:record >/dev/null 2>&1
+        ;;
+    recordly)
+        hyprctl dispatch 'function() if hl.plugin.goldengate then hl.plugin.goldengate.recordly() end end' >/dev/null 2>&1 || \
+            exec "$HOME/.local/bin/goldengate-capture" --recordly
+        ;;
+    colorpicker)
+        hyprctl dispatch 'function() if hl.plugin.goldengate then hl.plugin.goldengate.colorpicker() end end' >/dev/null 2>&1 || \
+            hyprctl dispatch goldengate:colorpicker >/dev/null 2>&1
+        ;;
     status)
         if hyprctl plugin list 2>/dev/null | grep -q goldengate; then
             info "goldengate: loaded"
@@ -142,7 +274,7 @@ case "${1:-status}" in
         exec "$HOME/.local/share/hyprland-ggate/uninstall.sh" "${@:2}"
         ;;
     *)
-        echo "usage: ggate {on|off|reload|settings|notifications|widgets|status|uninstall}"
+        echo "usage: ggate {on|off|reload|settings|notifications|widgets|lock|power|screenshot|record|recordly|colorpicker|status|uninstall}"
         exit 1
         ;;
 esac

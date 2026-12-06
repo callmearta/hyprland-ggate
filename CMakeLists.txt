@@ -21,7 +21,9 @@ pkg_check_modules(deps REQUIRED IMPORTED_TARGET
     pangocairo
     cairo
     librsvg-2.0
-    gdk-pixbuf-2.0
+    libpng
+    libjpeg
+    pam
     glesv2
     egl
     libsystemd
@@ -43,9 +45,14 @@ add_library(goldengate SHARED
     src/ShellOverlay.cpp
     src/SettingsPanel.cpp
     src/NotifDaemon.cpp
+    src/AppMenuDaemon.cpp
     src/NotifPanel.cpp
     src/DesktopWidgets.cpp
+    src/WindowDeco.cpp
     src/WindowGlassDeco.cpp
+    src/LockScreen.cpp
+    src/PowerMenu.cpp
+    src/CaptureOverlay.cpp
     ${CMAKE_CURRENT_BINARY_DIR}/liquid_glass_shader.hpp
 )
 
@@ -59,3 +66,10 @@ target_link_libraries(goldengate PRIVATE
     pthread
     PkgConfig::deps
 )
+
+add_library(goldengate-xrecord SHARED
+    src/xrecord_shim.c
+)
+set_target_properties(goldengate-xrecord PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED ON)
+target_include_directories(goldengate-xrecord PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_link_libraries(goldengate-xrecord PRIVATE dl pthread)

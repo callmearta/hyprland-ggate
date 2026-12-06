@@ -1,0 +1,12 @@
+#!/usr/bin/env bash
+SHIM="$HOME/.local/lib/hyprland-ggate/libgoldengate-xrecord.so"
+if [ -f "$SHIM" ]; then
+    export LD_PRELOAD="${SHIM}${LD_PRELOAD:+:$LD_PRELOAD}"
+fi
+if [ -x "/opt/recordly/Recordly.AppImage" ]; then
+    exec /opt/recordly/Recordly.AppImage "$@"
+elif [ -x "/usr/bin/recordly" ]; then
+    exec /usr/bin/recordly "$@"
+fi
+echo "recordly binary not found" >&2
+exit 1

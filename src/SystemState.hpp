@@ -68,6 +68,10 @@ struct SSystemSnapshot {
     std::string kernelVer;
     std::string cpuModel;
     std::string gpuModel;
+
+    bool isRecording = false;
+    int recSeconds = 0;
+    std::string recBackend;
 };
 
 class CSystemState {
@@ -79,14 +83,17 @@ class CSystemState {
     void triggerPoll();
 
     static void spawnDetached(const std::string& cmd);
+    static void hyprDispatch(const std::string& dispatcher, const std::string& arg = "");
+    static void hyprKeyword(const std::string& key, const std::string& val);
     static std::string homeDir();
     static std::string iconPath(const std::string& rel);
     static std::string cleanAppName(const std::string& appClass);
     static std::string resolveAppIconPath(const std::string& appClass);
 
   private:
+    void initFastSnapshot();
     void pollLoop();
-    void pollOnce();
+    void pollOnce(bool includeSlow);
 
     std::mutex m_mtx;
     SSystemSnapshot m_snap;

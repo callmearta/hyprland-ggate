@@ -1,8 +1,17 @@
 # hyprland-ggate
 
-**Golden Gate 27** — a native C++ / OpenGL ES 3.0 Liquid Glass desktop shell plugin for **Hyprland**.
+**Golden Gate 27** — a native C++ / OpenGL ES 3.0 Liquid Glass desktop shell plugin for **Hyprland**, with zero Quickshell or Electron overhead.
 
-Includes a macOS-inspired top bar, physics-animated Liquid Glass dock (with drag-to-reorder), expandable Control Center, Notification Center & Calendar, desktop widgets, dynamic per-element adaptive text/icon contrast, and a full native Settings UI — with zero Quickshell/Electron overhead.
+## Features
+
+- **Top Bar & Global App Menu** — live D-Bus/GTK app menus, workspaces, clock, weather, and a theme-aware blurred black/white backdrop on workspaces with fullscreen/tiled apps.
+- **Liquid Glass Dock** — physics hover magnification, drag-to-reorder persistence, running dots, Downloads, and Trash.
+- **Window Pill Traffic Lights** — expandable Liquid Glass close/minimize/zoom pill with drag-to-move and native pointer cursor.
+- **Control Center** — quick toggles and expandable Wi-Fi, Bluetooth, Sound, Display, Power Profile, Appearance, and Media controls.
+- **Notification Center & Widgets** — native D-Bus notification daemon, live toasts, calendar, and desktop widgets.
+- **Screenshot, Recording & Color Picker** — region/full capture, annotation editor, OCR, QR scanner, screen recording (`gpu-screen-recorder` / `wf-recorder` / Recordly), and HEX/RGB/HSL color picker.
+- **Lock Screen & Power Menu** — native PAM lock screen with wallpaper, avatar, and power actions, plus a Liquid Glass power overlay.
+- **Native Settings & Adaptive Ink** — live tuning for glass optics, dock, top bar, wallpapers, and automatic dark/light text contrast.
 
 ## Screenshots
 
@@ -46,8 +55,14 @@ cd hyprland-ggate
 | Action | Shortcut | CLI |
 |---|---|---|
 | Open Settings | `SUPER + G` | `ggate settings` |
+| Control Center | `SUPER + SHIFT + C` | `hyprctl dispatch goldengate:controlcenter` |
 | Notification Center | `SUPER + N` | `ggate notifications` |
 | Toggle Desktop Widgets | `SUPER + W` | `ggate widgets` |
+| Lock Screen | `SUPER + L` | `ggate lock` |
+| Power Menu | `SUPER + SHIFT + P` | `ggate power` |
+| Screenshot / Edit | `Print` / `SHIFT + Print` | `ggate screenshot` |
+| Record Screen | `SUPER + SHIFT + R` | `ggate record` |
+| Color Picker | `SUPER + SHIFT + K` | `ggate colorpicker` |
 | Reload Plugin | `SUPER + SHIFT + G` | `ggate reload` |
 | Enable / Disable | — | `ggate on` / `ggate off` |
 

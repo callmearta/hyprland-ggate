@@ -1,6 +1,7 @@
 #include "SettingsPanel.hpp"
 #include "CairoTex.hpp"
 #include "LiquidGlassEngine.hpp"
+#include "ShellOverlay.hpp"
 #include "SystemState.hpp"
 
 #include <hyprland/src/Compositor.hpp>
@@ -235,9 +236,8 @@ void CSettingsPanel::draw(const SShellConfig& cfg, const SSystemSnapshot& snap, 
     // Scissor-clipped scrollable content area
     const float viewTop = py + 56.f * scale;
     const float viewH = ph - 72.f * scale;
-    glEnable(GL_SCISSOR_TEST);
-    glScissor(static_cast<GLint>(cx - 4.f * scale), static_cast<GLint>(viewTop),
-              static_cast<GLsizei>(cw + 8.f * scale), static_cast<GLsizei>(viewH));
+    g_glassEngine.pushClip(static_cast<int>(cx - 4.f * scale), static_cast<int>(viewTop),
+                           static_cast<int>(cw + 8.f * scale), static_cast<int>(viewH));
 
     const float tabE = easeOutCubic(m_tabFadeT);
     const float cAlpha = ease * tabE;
@@ -408,10 +408,11 @@ void CSettingsPanel::draw(const SShellConfig& cfg, const SSystemSnapshot& snap, 
         drawDropdownRow("Display Scale", 4, "1.0x / 1.25x / 1.5x", {"1.0x (Native)", "1.25x", "1.5x"}, 0);
         drawToggleRow("Variable Refresh (VRR)", 15, cfg.vrrEnabled);
 
-        beginSection("WINDOWS", 3);
+        beginSection("WINDOWS", 4);
         drawSliderRow("Corner Rounding", 22, cfg.winRounding, 0.0f, 28.0f, fmtFloat(cfg.winRounding, 0, " px"));
         drawSliderRow("Window Gaps", 23, cfg.winGaps, 0.0f, 20.0f, fmtFloat(cfg.winGaps, 0, " px"));
         drawToggleRow("Ambient Shadows", 14, cfg.winShadows);
+        drawToggleRow("Window Traffic Pill", 20, cfg.winTrafficPill);
     } else if (m_tab == 4) { // Input
         beginSection("KEYBOARD", 2);
         drawButtonRow("Active Layout (" + snap.kbLayout + ")", "Switch", 280);
@@ -518,9 +519,10 @@ void CSettingsPanel::draw(const SShellConfig& cfg, const SSystemSnapshot& snap, 
         drawInfoRow("GPU", snap.gpuModel);
         drawInfoRow("Uptime", snap.uptimeStr);
 
-        beginSection("SESSION", 4);
+        beginSection("SESSION", 5);
         drawButtonRow("Lock Screen", "Lock", 291);
         drawButtonRow("Sleep / Suspend", "Suspend", 292);
+        drawButtonRow(m_confirmPower == 3 ? "Click again to Log Out" : "Log Out Session", m_confirmPower == 3 ? "Confirm" : "Log Out", 295, m_confirmPower != 3);
         drawButtonRow(m_confirmPower == 1 ? "Click again to Reboot" : "Restart System", m_confirmPower == 1 ? "Confirm" : "Reboot", 293, m_confirmPower != 1);
         drawButtonRow(m_confirmPower == 2 ? "Click again to Shut Down" : "Shut Down System", m_confirmPower == 2 ? "Confirm" : "Power Off", 294, m_confirmPower != 2);
     }
@@ -529,7 +531,7 @@ void CSettingsPanel::draw(const SShellConfig& cfg, const SSystemSnapshot& snap, 
     m_maxScroll = std::max(0.0f, totalH - viewH);
     m_scrollY = std::clamp(m_scrollY, 0.0f, m_maxScroll);
 
-    glDisable(GL_SCISSOR_TEST);
+    g_glassEngine.popClip();
 
     // Floating macOS Pop-Up Dropdown Menu (drawn outside scissor clip)
     if (m_openDropId >= 0 && m_activeDrop.id == m_openDropId && !m_activeDrop.items.empty()) {
@@ -674,6 +676,7 @@ bool CSettingsPanel::onMouseButton(SShellConfig& cfg, const SSystemSnapshot& sna
                 else if (h.idx == 12) { CSystemState::spawnDetached("wpctl set-mute @DEFAULT_AUDIO_SINK@ toggle"); g_sysState.triggerPoll(); }
                 else if (h.idx == 13) { CSystemState::spawnDetached("wpctl set-mute @DEFAULT_AUDIO_SOURCE@ toggle"); g_sysState.triggerPoll(); }
                 else if (h.idx == 14) { cfg.winShadows = !cfg.winShadows; CSystemState::spawnDetached(std::string("hyprctl keyword decoration:shadow:enabled ") + (cfg.winShadows ? "true" : "false")); }
+                else if (h.idx == 20) { cfg.winTrafficPill = !cfg.winTrafficPill; }
                 else if (h.idx == 15) { cfg.vrrEnabled = !cfg.vrrEnabled; CSystemState::spawnDetached(std::string("hyprctl keyword misc:vrr ") + (cfg.vrrEnabled ? "1" : "0")); }
                 else if (h.idx == 16) { cfg.mouseFlatAccel = !cfg.mouseFlatAccel; CSystemState::spawnDetached(std::string("hyprctl keyword input:accel_profile ") + (cfg.mouseFlatAccel ? "flat" : "adaptive")); }
                 else if (h.idx == 17) { cfg.naturalScroll = !cfg.naturalScroll; CSystemState::spawnDetached(std::string("hyprctl keyword input:natural_scroll ") + (cfg.naturalScroll ? "true" : "false")); }
@@ -710,8 +713,9 @@ bool CSettingsPanel::onMouseButton(SShellConfig& cfg, const SSystemSnapshot& sna
                         g_sysState.triggerPoll();
                     }
                 } else if (h.idx == 280) { CSystemState::spawnDetached("hyprctl switchxkblayout all next"); g_sysState.triggerPoll(); }
-                else if (h.idx == 291) { close(); CSystemState::spawnDetached("hyprlock || swaylock || loginctl lock-session"); }
-                else if (h.idx == 292) { close(); CSystemState::spawnDetached("systemctl suspend"); }
+                else if (h.idx == 291) { close(); g_shellOverlay.lockScreen(); }
+                else if (h.idx == 292) { close(); g_shellOverlay.lockScreen(); CSystemState::spawnDetached("systemctl suspend"); }
+                else if (h.idx == 295) { if (m_confirmPower == 3) { close(); CSystemState::hyprDispatch("exit"); } else m_confirmPower = 3; }
                 else if (h.idx == 293) { if (m_confirmPower == 1) { close(); CSystemState::spawnDetached("systemctl reboot"); } else m_confirmPower = 1; }
                 else if (h.idx == 294) { if (m_confirmPower == 2) { close(); CSystemState::spawnDetached("systemctl poweroff"); } else m_confirmPower = 2; }
             }

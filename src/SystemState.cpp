@@ -1,6 +1,7 @@
 #include "SystemState.hpp"
 
 CSystemState g_sysState;
+#include <hyprland/src/plugins/PluginAPI.hpp>
 #include <algorithm>
 #include <cctype>
 #include <chrono>
@@ -9,7 +10,9 @@ CSystemState g_sysState;
 #include <ctime>
 #include <filesystem>
 #include <fstream>
+#include <signal.h>
 #include <sstream>
+#include <sys/utsname.h>
 #include <unistd.h>
 
 namespace fs = std::filesystem;
@@ -45,13 +48,43 @@ std::string CSystemState::iconPath(const std::string& rel) {
 extern char** environ;
 
 void CSystemState::spawnDetached(const std::string& cmd) {
+    if (cmd.empty()) return;
     posix_spawnattr_t attr;
     posix_spawnattr_init(&attr);
     posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETSID);
+
+    // Fast path: if no shell metacharacters, exec directly without /bin/sh -c
+    const bool hasMeta = (cmd.find_first_of("|&;<>()$`\\\"'*?~") != std::string::npos);
+    if (!hasMeta) {
+        std::vector<std::string> args;
+        std::istringstream iss(cmd);
+        std::string tok;
+        while (iss >> tok) args.push_back(std::move(tok));
+        if (!args.empty() && args[0].find('=') == std::string::npos) {
+            std::vector<char*> argv;
+            argv.reserve(args.size() + 1);
+            for (auto& a : args) argv.push_back(a.data());
+            argv.push_back(nullptr);
+            pid_t pid = 0;
+            if (posix_spawnp(&pid, argv[0], nullptr, &attr, argv.data(), environ) == 0) {
+                posix_spawnattr_destroy(&attr);
+                return;
+            }
+        }
+    }
+
     const char* argv[] = {"sh", "-c", cmd.c_str(), nullptr};
     pid_t pid = 0;
     posix_spawnp(&pid, "sh", nullptr, &attr, const_cast<char* const*>(argv), environ);
     posix_spawnattr_destroy(&attr);
+}
+
+void CSystemState::hyprDispatch(const std::string& dispatcher, const std::string& arg) {
+    HyprlandAPI::invokeHyprctlCommand("dispatch", arg.empty() ? dispatcher : (dispatcher + " " + arg));
+}
+
+void CSystemState::hyprKeyword(const std::string& key, const std::string& val) {
+    HyprlandAPI::invokeHyprctlCommand("keyword", key + " " + val);
 }
 
 std::string CSystemState::cleanAppName(const std::string& appClass) {
@@ -104,8 +137,66 @@ std::string CSystemState::resolveAppIconPath(const std::string& appClass) {
     return tahoe("App Store");
 }
 
+void CSystemState::initFastSnapshot() {
+    SSystemSnapshot next;
+    std::time_t t = std::time(nullptr);
+    std::tm tm{};
+    localtime_r(&t, &tm);
+    char clk[64], bigT[16], fullD[64];
+    std::strftime(clk, sizeof(clk), "%a %b %-d  %H:%M", &tm);
+    std::strftime(bigT, sizeof(bigT), "%H:%M", &tm);
+    std::strftime(fullD, sizeof(fullD), "%A, %b %-d", &tm);
+    next.clockStr = clk;
+    next.timeBigStr = bigT;
+    next.dateFullStr = fullD;
+
+    struct utsname uts{};
+    if (uname(&uts) == 0) next.kernelVer = uts.release;
+
+    {
+        std::ifstream f("/etc/os-release");
+        std::string line;
+        while (std::getline(f, line)) {
+            if (line.rfind("PRETTY_NAME=", 0) == 0) {
+                std::string v = line.substr(12);
+                if (v.size() >= 2 && v.front() == '"' && v.back() == '"') v = v.substr(1, v.size() - 2);
+                if (!v.empty()) next.osName = v;
+                break;
+            }
+        }
+    }
+    {
+        std::ifstream f("/proc/cpuinfo");
+        std::string line;
+        while (std::getline(f, line)) {
+            if (line.rfind("model name", 0) == 0) {
+                auto p = line.find(':');
+                if (p != std::string::npos) {
+                    std::string v = line.substr(p + 1);
+                    size_t s = v.find_first_not_of(" \t");
+                    next.cpuModel = (s == std::string::npos) ? "" : v.substr(s);
+                }
+                break;
+            }
+        }
+    }
+    {
+        std::ifstream fw(homeDir() + "/.cache/goldengate/weather.cache");
+        if (fw.is_open()) {
+            std::getline(fw, next.weatherTemp);
+            std::getline(fw, next.weatherCity);
+            std::getline(fw, next.weatherDesc);
+            std::getline(fw, next.weatherFeels);
+        }
+    }
+
+    std::lock_guard<std::mutex> lk(m_mtx);
+    m_snap = std::move(next);
+}
+
 void CSystemState::start() {
     if (m_running.exchange(true)) return;
+    initFastSnapshot();
     m_worker = std::thread(&CSystemState::pollLoop, this);
 }
 
@@ -129,11 +220,11 @@ void CSystemState::triggerPoll() {
     m_wakePoll.store(true);
 }
 
-void CSystemState::pollOnce() {
+void CSystemState::pollOnce(bool includeSlow) {
     SSystemSnapshot next;
     {
         std::lock_guard<std::mutex> lk(m_mtx);
-        next.kbLayout = m_snap.kbLayout;
+        next = m_snap;
     }
 
     // Clock
@@ -199,22 +290,23 @@ void CSystemState::pollOnce() {
         }
     }
 
-    // Weather (auto-detected via IP or GGATE_LAT/GGATE_LON/GGATE_CITY, cached 15 min)
+    // Weather (async background fetch every 15 min, cached on disk)
     static auto lastWeather = std::chrono::steady_clock::time_point{};
-    static std::string cachedTemp = "--°", cachedCity = "Weather", cachedDesc = "", cachedFeels = "";
-    static std::string cachedLat, cachedLon;
+    static std::atomic<bool> weatherFetching{false};
     auto nowW = std::chrono::steady_clock::now();
-    if (lastWeather == std::chrono::steady_clock::time_point{} ||
-        std::chrono::duration_cast<std::chrono::minutes>(nowW - lastWeather).count() >= 15) {
+    if (!weatherFetching.load() &&
+        (lastWeather == std::chrono::steady_clock::time_point{} ||
+         std::chrono::duration_cast<std::chrono::minutes>(nowW - lastWeather).count() >= 15)) {
         lastWeather = nowW;
-        if (cachedLat.empty()) {
+        weatherFetching.store(true);
+        std::thread([this]() {
+            std::string lat, lon, city = "Weather", temp = "--°", desc, feels;
             const char* eLat = std::getenv("GGATE_LAT");
             const char* eLon = std::getenv("GGATE_LON");
             const char* eCity = std::getenv("GGATE_CITY");
             if (eLat && eLon) {
-                cachedLat = eLat;
-                cachedLon = eLon;
-                if (eCity) cachedCity = eCity;
+                lat = eLat; lon = eLon;
+                if (eCity) city = eCity;
             } else {
                 std::string loc = runCmd("curl -s --max-time 3 'http://ip-api.com/json/?fields=city,lat,lon' 2>/dev/null");
                 auto extractStr = [&](const char* k) -> std::string {
@@ -235,47 +327,73 @@ void CSystemState::pollOnce() {
                 std::string c = extractStr("\"city\"");
                 std::string la = extractNum("\"lat\"");
                 std::string lo = extractNum("\"lon\"");
-                if (!c.empty()) cachedCity = c;
-                if (!la.empty() && !lo.empty()) { cachedLat = la; cachedLon = lo; }
+                if (!c.empty()) city = c;
+                if (!la.empty() && !lo.empty()) { lat = la; lon = lo; }
             }
-        }
-        std::string wjson = cachedLat.empty() ? "" : runCmd(("curl -s --max-time 3 'https://api.open-meteo.com/v1/forecast?latitude=" + cachedLat + "&longitude=" + cachedLon + "&current=temperature_2m,apparent_temperature,weather_code' 2>/dev/null").c_str());
-        auto findNum = [&](const char* k, float& out) -> bool {
-            auto p = wjson.find(k);
-            if (p == std::string::npos) return false;
-            p = wjson.find(':', p);
-            if (p == std::string::npos) return false;
-            try { out = std::stof(wjson.substr(p + 1)); return true; } catch (...) { return false; }
-        };
-        float temp = 0.f, feels = 0.f, codeF = 0.f;
-        if (findNum("\"temperature_2m\"", temp)) {
-            char tb[16];
-            std::snprintf(tb, sizeof(tb), "%.0f°", temp);
-            cachedTemp = tb;
-        }
-        if (findNum("\"apparent_temperature\"", feels)) {
-            char fb[32];
-            std::snprintf(fb, sizeof(fb), "Feels %.0f°", feels);
-            cachedFeels = fb;
-        }
-        if (findNum("\"weather_code\"", codeF)) {
-            int c = static_cast<int>(codeF);
-            if (c == 0) cachedDesc = "Clear";
-            else if (c <= 3) cachedDesc = "Partly Cloudy";
-            else if (c <= 48) cachedDesc = "Foggy";
-            else if (c <= 67) cachedDesc = "Rain";
-            else if (c <= 77) cachedDesc = "Snow";
-            else if (c <= 82) cachedDesc = "Showers";
-            else cachedDesc = "Storm";
+            std::string wjson = lat.empty() ? "" : runCmd(("curl -s --max-time 3 'https://api.open-meteo.com/v1/forecast?latitude=" + lat + "&longitude=" + lon + "&current=temperature_2m,apparent_temperature,weather_code' 2>/dev/null").c_str());
+            auto findNum = [&](const char* k, float& out) -> bool {
+                auto p = wjson.find(k);
+                if (p == std::string::npos) return false;
+                p = wjson.find(':', p);
+                if (p == std::string::npos) return false;
+                try { out = std::stof(wjson.substr(p + 1)); return true; } catch (...) { return false; }
+            };
+            float tf = 0.f, ff = 0.f, cf = 0.f;
+            if (findNum("\"temperature_2m\"", tf)) {
+                char tb[16]; std::snprintf(tb, sizeof(tb), "%.0f°", tf); temp = tb;
+            }
+            if (findNum("\"apparent_temperature\"", ff)) {
+                char fb[32]; std::snprintf(fb, sizeof(fb), "Feels %.0f°", ff); feels = fb;
+            }
+            if (findNum("\"weather_code\"", cf)) {
+                int c = static_cast<int>(cf);
+                if (c == 0) desc = "Clear";
+                else if (c <= 3) desc = "Partly Cloudy";
+                else if (c <= 48) desc = "Foggy";
+                else if (c <= 67) desc = "Rain";
+                else if (c <= 77) desc = "Snow";
+                else if (c <= 82) desc = "Showers";
+                else desc = "Storm";
+            }
+            {
+                std::error_code ec;
+                fs::create_directories(homeDir() + "/.cache/goldengate", ec);
+                std::ofstream fw(homeDir() + "/.cache/goldengate/weather.cache");
+                if (fw.is_open()) fw << temp << "\n" << city << "\n" << desc << "\n" << feels << "\n";
+            }
+            {
+                std::lock_guard<std::mutex> lk(m_mtx);
+                m_snap.weatherTemp = temp;
+                m_snap.weatherCity = city;
+                m_snap.weatherDesc = desc;
+                m_snap.weatherFeels = feels;
+            }
+            weatherFetching.store(false);
+        }).detach();
+    }
+
+    // Recording status (zero-fork PID check)
+    {
+        next.isRecording = false;
+        next.recSeconds = 0;
+        std::string recDir = homeDir() + "/.cache/goldengate/recording";
+        std::ifstream fp(recDir + "/rec_pid");
+        pid_t rpid = 0;
+        if (fp >> rpid && rpid > 0 && kill(rpid, 0) == 0) {
+            next.isRecording = true;
+            std::ifstream fe(recDir + "/rec_start_epoch");
+            long long epoch = 0;
+            if (fe >> epoch && epoch > 0) {
+                next.recSeconds = std::max(0, static_cast<int>(std::time(nullptr) - epoch));
+            }
+            std::ifstream fb(recDir + "/rec_backend");
+            std::getline(fb, next.recBackend);
         }
     }
-    next.weatherTemp = cachedTemp;
-    next.weatherCity = cachedCity;
-    next.weatherDesc = cachedDesc;
-    next.weatherFeels = cachedFeels;
 
-    // Wi-Fi
-    std::string wifi = runCmd("nmcli -t -f ACTIVE,SSID dev wifi 2>/dev/null | grep '^yes:' | head -n1 | cut -d: -f2-");
+    if (includeSlow) {
+        // Wi-Fi
+        std::string wifi = runCmd("nmcli -t -f ACTIVE,SSID dev wifi 2>/dev/null | grep '^yes:' | head -n1 | cut -d: -f2-");
     if (!wifi.empty()) {
         next.wifiEnabled = true;
         next.wifiSsid = wifi;
@@ -433,6 +551,7 @@ void CSystemState::pollOnce() {
     if (!bri.empty()) {
         try { next.brightnessPct = std::clamp(std::stoi(bri), 5, 100); } catch (...) {}
     }
+    } // end includeSlow
 
     // Trash
     std::error_code ec;
@@ -457,9 +576,11 @@ void CSystemState::pollOnce() {
 }
 
 void CSystemState::pollLoop() {
+    int tick = 0;
     while (m_running.load()) {
-        m_wakePoll.store(false);
-        pollOnce();
+        bool forced = m_wakePoll.exchange(false);
+        pollOnce(forced || (tick % 4 == 0));
+        tick++;
         for (int i = 0; i < 20 && m_running.load() && !m_wakePoll.load(); ++i) {
             std::this_thread::sleep_for(std::chrono::milliseconds(100));
         }

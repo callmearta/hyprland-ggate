@@ -9,7 +9,9 @@ CShellOverlay g_shellOverlay;
 #include <hyprland/src/desktop/state/FocusState.hpp>
 #include <hyprland/src/desktop/state/WindowState.hpp>
 #include <hyprland/src/desktop/view/window/Window.hpp>
+#include <hyprland/src/desktop/view/window/WindowBackend.hpp>
 #include <hyprland/src/managers/eventLoop/EventLoopManager.hpp>
+#include <hyprland/src/managers/fullscreen/FullscreenController.hpp>
 #include <hyprland/src/managers/input/InputManager.hpp>
 #include <hyprland/src/output/Monitor.hpp>
 #include <hyprland/src/render/OpenGL.hpp>
@@ -74,10 +76,14 @@ void CShellOverlay::init() {
     setenv("GDK_BACKEND", "wayland,x11", 1);
     setenv("NO_AT_BRIDGE", "1", 1);
     setenv("GTK_A11Y", "none", 1);
+    setenv("GTK_USE_PORTAL", "0", 1);
+    setenv("__GL_THREADED_OPTIMIZATIONS", "1", 1);
+    unsetenv("GTK_MODULES");
 
     m_cfg.load();
     m_notifs.setOptions(m_cfg.notifDnd, m_cfg.notifSound);
     m_notifs.start();
+    m_appMenu.start();
     const std::string h = CSystemState::homeDir();
     std::ifstream df(h + "/.config/goldengate/dock.conf");
     if (df.is_open()) {
@@ -114,9 +120,16 @@ void CShellOverlay::init() {
         if (auto m = Desktop::focusState()->monitor()) g_pHyprRenderer->damageMonitor(m);
     }, nullptr);
     if (g_pEventLoopManager) g_pEventLoopManager->addTimer(m_hideTimer);
+
+    std::vector<std::pair<std::string, int>> preItems;
+    for (const auto& item : m_pinned) {
+        if (!item.iconPath.empty()) preItems.emplace_back(item.iconPath, 88);
+    }
+    g_texCache.preloadIconsAsync(preItems);
 }
 
 void CShellOverlay::destroy() {
+    m_appMenu.stop();
     m_notifs.stop();
     if (m_hideTimer) {
         m_hideTimer->cancel();
@@ -127,6 +140,7 @@ void CShellOverlay::destroy() {
     m_dockHits.clear();
     m_ccHits.clear();
     m_menuHits.clear();
+    m_barFsBg.clear();
 }
 
 void CShellOverlay::closePopups() {
@@ -135,6 +149,8 @@ void CShellOverlay::closePopups() {
     m_appleMenuOpen = false;
     m_notifPanel.close();
     m_activeAppMenu.clear();
+    m_hoveredSubIdx = -1;
+    m_submenuHits.clear();
     m_lastAnimTime = std::chrono::steady_clock::now();
 }
 
@@ -170,6 +186,53 @@ void CShellOverlay::toggleNotifPanel() {
 void CShellOverlay::toggleWidgets() {
     m_cfg.showWidgets = !m_cfg.showWidgets;
     m_cfg.save();
+}
+
+void CShellOverlay::lockScreen() {
+    closePopups();
+    m_powerMenu.close();
+    m_capture.close();
+    m_settings.close();
+    m_lockScreen.lock();
+    m_lastAnimTime = std::chrono::steady_clock::now();
+}
+
+void CShellOverlay::togglePowerMenu() {
+    if (m_lockScreen.isLocked()) return;
+    bool next = !m_powerMenu.isOpen();
+    closePopups();
+    if (next) m_powerMenu.open();
+    else m_powerMenu.close();
+    m_lastAnimTime = std::chrono::steady_clock::now();
+}
+
+void CShellOverlay::openCapture(ECaptureStartMode mode) {
+    if (m_lockScreen.isLocked()) return;
+    if (m_capture.isOpen() && mode == ECaptureStartMode::Default) {
+        m_capture.close();
+        m_lastAnimTime = std::chrono::steady_clock::now();
+        return;
+    }
+    closePopups();
+    m_powerMenu.close();
+    auto mon = Desktop::focusState()->monitor();
+    int fbW = mon ? static_cast<int>(mon->m_pixelSize.x) : 1920;
+    int fbH = mon ? static_cast<int>(mon->m_pixelSize.y) : 1080;
+    float sc = mon ? mon->m_scale : 1.0f;
+    std::string mn = mon ? mon->m_name : "";
+    m_capture.open(mode, fbW, fbH, sc, mn);
+    m_lastAnimTime = std::chrono::steady_clock::now();
+}
+
+void CShellOverlay::toggleRecord() {
+    if (m_lockScreen.isLocked()) return;
+    auto snap = g_sysState.snapshot();
+    if (snap.isRecording) {
+        CSystemState::spawnDetached(CSystemState::homeDir() + "/.local/bin/goldengate-capture --stop-record");
+        g_sysState.triggerPoll();
+        return;
+    }
+    openCapture(ECaptureStartMode::Video);
 }
 
 std::vector<SDockApp> CShellOverlay::buildDockList() const {
@@ -220,15 +283,22 @@ std::vector<SMenuItem> CShellOverlay::currentMenuItems() const {
     }
     if (m_appleMenuOpen) {
         return {
-            {"About This Mac", "ghostty -e sh -c 'fastfetch || uname -a; read'"},
-            {"Settings...", "internal:settings"},
+            {"About This System", "internal:about"},
+            {"System Settings...", "internal:settings"},
             {"", "", true},
             {m_cfg.darkMode ? "Switch to Light Glass" : "Switch to Dark Glass", "internal:dark"},
             {"Mission Control", "hyprctl dispatch hyprexpo:expo toggle || hyprctl dispatch hymission:toggle"},
+            {"Screenshot & Record...", "internal:capture"},
             {"", "", true},
-            {"Lock Screen", "hyprlock || swaylock || loginctl lock-session"},
-            {"Switch to Serpantinum", "goldengate off"},
-            {"Reload GoldenGate", "goldengate reload"},
+            {"Sleep", "internal:power:suspend"},
+            {"Restart...", "internal:power:reboot"},
+            {"Shut Down...", "internal:power:shutdown"},
+            {"", "", true},
+            {"Lock Screen", "internal:lock"},
+            {"Log Out...", "internal:power:logout"},
+            {"", "", true},
+            {"Reload GoldenGate", "ggate reload"},
+            {"Switch to Serpantinum", "ggate off"},
         };
     }
     if (m_activeAppMenu == "file") {
@@ -241,7 +311,11 @@ std::vector<SMenuItem> CShellOverlay::currentMenuItems() const {
     }
     if (m_activeAppMenu == "edit") {
         return {
-            {"Screenshot Region", "grim -g \"$(slurp)\" - | wl-copy"},
+            {"Screenshot & Record...", "internal:capture"},
+            {"Record Screen...", "internal:record"},
+            {"Recordly Studio", "internal:recordly"},
+            {"Color Picker", "internal:colorpicker"},
+            {"", "", true},
             {"Clipboard", "vicinae toggle"},
         };
     }
@@ -263,6 +337,310 @@ std::vector<SMenuItem> CShellOverlay::currentMenuItems() const {
     };
 }
 
+namespace {
+
+std::string sendKeyCmd(const std::string& wtypeArgs) {
+    return "sh -c 'sleep 0.04; wtype " + wtypeArgs + "'";
+}
+
+SAppMenuEntry makeItem(const std::string& label, const std::string& shortcut, const std::string& cmd) {
+    SAppMenuEntry e;
+    e.label = label;
+    e.shortcut = shortcut;
+    e.shellCmd = cmd;
+    e.enabled = !cmd.empty();
+    return e;
+}
+
+SAppMenuEntry makeSep() {
+    SAppMenuEntry e;
+    e.isSep = true;
+    return e;
+}
+
+SAppTopMenu makeWindowMenu() {
+    return {0, "Window", {
+        makeItem("Minimize", "", "hyprctl dispatch movetoworkspacesilent special:minimized"),
+        makeItem("Zoom", "", "hyprctl dispatch fullscreen 1"),
+        makeItem("Toggle Floating", "", "hyprctl dispatch togglefloating"),
+        makeItem("Mission Control", "", "hyprctl dispatch hyprexpo:expo toggle || hyprctl dispatch hymission:toggle"),
+        makeSep(),
+        makeItem("Close Window", "", "hyprctl dispatch killactive"),
+    }};
+}
+
+std::vector<SAppTopMenu> buildAppMenusForClass(const std::string& rawAppId) {
+    std::string id = rawAppId;
+    for (char& c : id) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+
+    auto isAny = [&](std::initializer_list<const char*> keys) {
+        for (const char* k : keys) {
+            if (id.find(k) != std::string::npos) return true;
+        }
+        return false;
+    };
+
+    if (isAny({"chrome", "chromium", "brave", "vivaldi", "firefox", "zen"})) {
+        return {
+            {0, "File", {
+                makeItem("New Tab", "^T", sendKeyCmd("-M ctrl -k t -m ctrl")),
+                makeItem("New Window", "^N", sendKeyCmd("-M ctrl -k n -m ctrl")),
+                makeItem("New Private Window", "⇧^N", sendKeyCmd("-M ctrl -M shift -k n -m shift -m ctrl")),
+                makeItem("Reopen Closed Tab", "⇧^T", sendKeyCmd("-M ctrl -M shift -k t -m shift -m ctrl")),
+                makeSep(),
+                makeItem("Close Tab", "^W", sendKeyCmd("-M ctrl -k w -m ctrl")),
+                makeItem("Save Page...", "^S", sendKeyCmd("-M ctrl -k s -m ctrl")),
+                makeItem("Print...", "^P", sendKeyCmd("-M ctrl -k p -m ctrl")),
+            }},
+            {0, "Edit", {
+                makeItem("Undo", "^Z", sendKeyCmd("-M ctrl -k z -m ctrl")),
+                makeItem("Redo", "⇧^Z", sendKeyCmd("-M ctrl -M shift -k z -m shift -m ctrl")),
+                makeSep(),
+                makeItem("Cut", "^X", sendKeyCmd("-M ctrl -k x -m ctrl")),
+                makeItem("Copy", "^C", sendKeyCmd("-M ctrl -k c -m ctrl")),
+                makeItem("Paste", "^V", sendKeyCmd("-M ctrl -k v -m ctrl")),
+                makeItem("Select All", "^A", sendKeyCmd("-M ctrl -k a -m ctrl")),
+                makeSep(),
+                makeItem("Find in Page", "^F", sendKeyCmd("-M ctrl -k f -m ctrl")),
+            }},
+            {0, "View", {
+                makeItem("Reload Page", "^R", sendKeyCmd("-M ctrl -k r -m ctrl")),
+                makeItem("Hard Reload", "⇧^R", sendKeyCmd("-M ctrl -M shift -k r -m shift -m ctrl")),
+                makeSep(),
+                makeItem("Zoom In", "^+", sendKeyCmd("-M ctrl -k equal -m ctrl")),
+                makeItem("Zoom Out", "^-", sendKeyCmd("-M ctrl -k minus -m ctrl")),
+                makeItem("Actual Size", "^0", sendKeyCmd("-M ctrl -k 0 -m ctrl")),
+                makeSep(),
+                makeItem("Developer Tools", "⇧^I", sendKeyCmd("-M ctrl -M shift -k i -m shift -m ctrl")),
+                makeItem("Toggle Fullscreen", "F11", "hyprctl dispatch fullscreen 0"),
+            }},
+            {0, "History", {
+                makeItem("Back", "⌥←", sendKeyCmd("-M alt -k Left -m alt")),
+                makeItem("Forward", "⌥→", sendKeyCmd("-M alt -k Right -m alt")),
+                makeSep(),
+                makeItem("Show Full History", "^H", sendKeyCmd("-M ctrl -k h -m ctrl")),
+                makeItem("Downloads", "^J", sendKeyCmd("-M ctrl -k j -m ctrl")),
+            }},
+            {0, "Bookmarks", {
+                makeItem("Bookmark This Tab", "^D", sendKeyCmd("-M ctrl -k d -m ctrl")),
+                makeItem("Bookmark Manager", "⇧^O", sendKeyCmd("-M ctrl -M shift -k o -m shift -m ctrl")),
+            }},
+            makeWindowMenu(),
+        };
+    }
+
+    if (isAny({"antigravity", "code", "cursor", "zed"})) {
+        return {
+            {0, "File", {
+                makeItem("New File", "^N", sendKeyCmd("-M ctrl -k n -m ctrl")),
+                makeItem("Open File...", "^O", sendKeyCmd("-M ctrl -k o -m ctrl")),
+                makeSep(),
+                makeItem("Save", "^S", sendKeyCmd("-M ctrl -k s -m ctrl")),
+                makeItem("Save All", "^K S", sendKeyCmd("-M ctrl -k s -m ctrl")),
+                makeSep(),
+                makeItem("Close Editor", "^W", sendKeyCmd("-M ctrl -k w -m ctrl")),
+                makeItem("Close Window", "", "hyprctl dispatch killactive"),
+            }},
+            {0, "Edit", {
+                makeItem("Undo", "^Z", sendKeyCmd("-M ctrl -k z -m ctrl")),
+                makeItem("Redo", "⇧^Z", sendKeyCmd("-M ctrl -M shift -k z -m shift -m ctrl")),
+                makeSep(),
+                makeItem("Cut", "^X", sendKeyCmd("-M ctrl -k x -m ctrl")),
+                makeItem("Copy", "^C", sendKeyCmd("-M ctrl -k c -m ctrl")),
+                makeItem("Paste", "^V", sendKeyCmd("-M ctrl -k v -m ctrl")),
+                makeSep(),
+                makeItem("Find", "^F", sendKeyCmd("-M ctrl -k f -m ctrl")),
+                makeItem("Replace", "^H", sendKeyCmd("-M ctrl -k h -m ctrl")),
+            }},
+            {0, "Selection", {
+                makeItem("Select All", "^A", sendKeyCmd("-M ctrl -k a -m ctrl")),
+                makeItem("Add Next Occurrence", "^D", sendKeyCmd("-M ctrl -k d -m ctrl")),
+                makeItem("Move Line Up", "⌥↑", sendKeyCmd("-M alt -k Up -m alt")),
+                makeItem("Move Line Down", "⌥↓", sendKeyCmd("-M alt -k Down -m alt")),
+            }},
+            {0, "View", {
+                makeItem("Command Palette...", "⇧^P", sendKeyCmd("-M ctrl -M shift -k p -m shift -m ctrl")),
+                makeSep(),
+                makeItem("Explorer", "⇧^E", sendKeyCmd("-M ctrl -M shift -k e -m shift -m ctrl")),
+                makeItem("Search", "⇧^F", sendKeyCmd("-M ctrl -M shift -k f -m shift -m ctrl")),
+                makeItem("Source Control", "⇧^G", sendKeyCmd("-M ctrl -M shift -k g -m shift -m ctrl")),
+                makeSep(),
+                makeItem("Toggle Sidebar", "^B", sendKeyCmd("-M ctrl -k b -m ctrl")),
+                makeItem("Toggle Terminal", "^`", sendKeyCmd("-M ctrl -k grave -m ctrl")),
+                makeItem("Zoom In", "^+", sendKeyCmd("-M ctrl -k equal -m ctrl")),
+                makeItem("Zoom Out", "^-", sendKeyCmd("-M ctrl -k minus -m ctrl")),
+            }},
+            {0, "Go", {
+                makeItem("Quick Open", "^P", sendKeyCmd("-M ctrl -k p -m ctrl")),
+                makeItem("Go to Symbol", "⇧^O", sendKeyCmd("-M ctrl -M shift -k o -m shift -m ctrl")),
+                makeItem("Go to Line", "^G", sendKeyCmd("-M ctrl -k g -m ctrl")),
+                makeSep(),
+                makeItem("Back", "⌥←", sendKeyCmd("-M alt -k Left -m alt")),
+                makeItem("Forward", "⌥→", sendKeyCmd("-M alt -k Right -m alt")),
+            }},
+            {0, "Terminal", {
+                makeItem("New Terminal", "⇧^`", sendKeyCmd("-M ctrl -M shift -k grave -m shift -m ctrl")),
+                makeItem("Toggle Terminal", "^`", sendKeyCmd("-M ctrl -k grave -m ctrl")),
+            }},
+            makeWindowMenu(),
+        };
+    }
+
+    if (isAny({"telegram"})) {
+        return {
+            {0, "File", {
+                makeItem("Search", "^F", sendKeyCmd("-M ctrl -k f -m ctrl")),
+                makeItem("Lock Telegram", "^L", sendKeyCmd("-M ctrl -k l -m ctrl")),
+                makeSep(),
+                makeItem("Close Window", "", "hyprctl dispatch killactive"),
+            }},
+            {0, "Edit", {
+                makeItem("Undo", "^Z", sendKeyCmd("-M ctrl -k z -m ctrl")),
+                makeItem("Cut", "^X", sendKeyCmd("-M ctrl -k x -m ctrl")),
+                makeItem("Copy", "^C", sendKeyCmd("-M ctrl -k c -m ctrl")),
+                makeItem("Paste", "^V", sendKeyCmd("-M ctrl -k v -m ctrl")),
+                makeItem("Select All", "^A", sendKeyCmd("-M ctrl -k a -m ctrl")),
+            }},
+            {0, "Chat", {
+                makeItem("Next Chat", "^Tab", sendKeyCmd("-M ctrl -k Tab -m ctrl")),
+                makeItem("Previous Chat", "⇧^Tab", sendKeyCmd("-M ctrl -M shift -k Tab -m shift -m ctrl")),
+                makeItem("Jump to Bottom", "Esc", sendKeyCmd("-k Escape")),
+            }},
+            {0, "View", {
+                makeItem("Zoom In", "^+", sendKeyCmd("-M ctrl -k equal -m ctrl")),
+                makeItem("Zoom Out", "^-", sendKeyCmd("-M ctrl -k minus -m ctrl")),
+                makeItem("Reset Zoom", "^0", sendKeyCmd("-M ctrl -k 0 -m ctrl")),
+                makeItem("Toggle Fullscreen", "", "hyprctl dispatch fullscreen 0"),
+            }},
+            makeWindowMenu(),
+        };
+    }
+
+    if (id.empty() || isAny({"nautilus", "dolphin", "thunar"})) {
+        return {
+            {0, "File", {
+                makeItem("New Finder Window", "", "nautilus"),
+                makeItem("New Tab", "^T", sendKeyCmd("-M ctrl -k t -m ctrl")),
+                makeItem("New Folder", "⇧^N", sendKeyCmd("-M ctrl -M shift -k n -m shift -m ctrl")),
+                makeSep(),
+                makeItem("Properties", "⌥⏎", sendKeyCmd("-M alt -k Return -m alt")),
+                makeItem("Close Window", "", "hyprctl dispatch killactive"),
+            }},
+            {0, "Edit", {
+                makeItem("Undo", "^Z", sendKeyCmd("-M ctrl -k z -m ctrl")),
+                makeItem("Cut", "^X", sendKeyCmd("-M ctrl -k x -m ctrl")),
+                makeItem("Copy", "^C", sendKeyCmd("-M ctrl -k c -m ctrl")),
+                makeItem("Paste", "^V", sendKeyCmd("-M ctrl -k v -m ctrl")),
+                makeItem("Rename", "F2", sendKeyCmd("-k F2")),
+                makeItem("Move to Trash", "Del", sendKeyCmd("-k Delete")),
+                makeItem("Select All", "^A", sendKeyCmd("-M ctrl -k a -m ctrl")),
+            }},
+            {0, "View", {
+                makeItem("Show Hidden Files", "^H", sendKeyCmd("-M ctrl -k h -m ctrl")),
+                makeItem("Reload", "F5", sendKeyCmd("-k F5")),
+                makeSep(),
+                makeItem("Zoom In", "^+", sendKeyCmd("-M ctrl -k equal -m ctrl")),
+                makeItem("Zoom Out", "^-", sendKeyCmd("-M ctrl -k minus -m ctrl")),
+            }},
+            {0, "Go", {
+                makeItem("Back", "⌥←", sendKeyCmd("-M alt -k Left -m alt")),
+                makeItem("Forward", "⌥→", sendKeyCmd("-M alt -k Right -m alt")),
+                makeItem("Parent Folder", "⌥↑", sendKeyCmd("-M alt -k Up -m alt")),
+                makeItem("Home", "⌥Home", sendKeyCmd("-M alt -k Home -m alt")),
+                makeItem("Location Bar", "^L", sendKeyCmd("-M ctrl -k l -m ctrl")),
+            }},
+            makeWindowMenu(),
+        };
+    }
+
+    if (isAny({"ghostty", "kitty", "alacritty", "foot", "wezterm"})) {
+        return {
+            {0, "Shell", {
+                makeItem("New Window", "⇧^N", sendKeyCmd("-M ctrl -M shift -k n -m shift -m ctrl")),
+                makeItem("New Tab", "⇧^T", sendKeyCmd("-M ctrl -M shift -k t -m shift -m ctrl")),
+                makeSep(),
+                makeItem("Close Tab/Pane", "⇧^W", sendKeyCmd("-M ctrl -M shift -k w -m shift -m ctrl")),
+                makeItem("Close Window", "", "hyprctl dispatch killactive"),
+            }},
+            {0, "Edit", {
+                makeItem("Copy", "⇧^C", sendKeyCmd("-M ctrl -M shift -k c -m shift -m ctrl")),
+                makeItem("Paste", "⇧^V", sendKeyCmd("-M ctrl -M shift -k v -m shift -m ctrl")),
+                makeSep(),
+                makeItem("Clear", "^L", sendKeyCmd("-M ctrl -k l -m ctrl")),
+                makeItem("Find", "⇧^F", sendKeyCmd("-M ctrl -M shift -k f -m shift -m ctrl")),
+            }},
+            {0, "View", {
+                makeItem("Increase Font", "^+", sendKeyCmd("-M ctrl -k equal -m ctrl")),
+                makeItem("Decrease Font", "^-", sendKeyCmd("-M ctrl -k minus -m ctrl")),
+                makeItem("Reset Font", "^0", sendKeyCmd("-M ctrl -k 0 -m ctrl")),
+                makeItem("Toggle Fullscreen", "", "hyprctl dispatch fullscreen 0"),
+            }},
+            makeWindowMenu(),
+        };
+    }
+
+    return {
+        {0, "File", {
+            makeItem("New", "^N", sendKeyCmd("-M ctrl -k n -m ctrl")),
+            makeItem("Open...", "^O", sendKeyCmd("-M ctrl -k o -m ctrl")),
+            makeItem("Save", "^S", sendKeyCmd("-M ctrl -k s -m ctrl")),
+            makeItem("Print...", "^P", sendKeyCmd("-M ctrl -k p -m ctrl")),
+            makeSep(),
+            makeItem("Close Window", "", "hyprctl dispatch killactive"),
+        }},
+        {0, "Edit", {
+            makeItem("Undo", "^Z", sendKeyCmd("-M ctrl -k z -m ctrl")),
+            makeItem("Redo", "⇧^Z", sendKeyCmd("-M ctrl -M shift -k z -m shift -m ctrl")),
+            makeSep(),
+            makeItem("Cut", "^X", sendKeyCmd("-M ctrl -k x -m ctrl")),
+            makeItem("Copy", "^C", sendKeyCmd("-M ctrl -k c -m ctrl")),
+            makeItem("Paste", "^V", sendKeyCmd("-M ctrl -k v -m ctrl")),
+            makeItem("Select All", "^A", sendKeyCmd("-M ctrl -k a -m ctrl")),
+            makeItem("Find", "^F", sendKeyCmd("-M ctrl -k f -m ctrl")),
+        }},
+        {0, "View", {
+            makeItem("Zoom In", "^+", sendKeyCmd("-M ctrl -k equal -m ctrl")),
+            makeItem("Zoom Out", "^-", sendKeyCmd("-M ctrl -k minus -m ctrl")),
+            makeItem("Actual Size", "^0", sendKeyCmd("-M ctrl -k 0 -m ctrl")),
+            makeSep(),
+            makeItem("Toggle Fullscreen", "", "hyprctl dispatch fullscreen 0"),
+            makeItem("Toggle Appearance", "", "internal:dark"),
+        }},
+        makeWindowMenu(),
+        {0, "Help", {
+            makeItem("GoldenGate 27 Settings", "", "internal:settings"),
+        }},
+    };
+}
+
+} // namespace
+
+static bool workspaceHasFullscreen(PHLMONITOR pMonitor) {
+    if (!pMonitor) return false;
+    auto checkWs = [&](const PHLWORKSPACE& ws) -> bool {
+        if (!ws) return false;
+        if (Fullscreen::controller() && Fullscreen::controller()->hasFullscreen(ws))
+            return true;
+        const double monW = pMonitor->m_size.x;
+        const double monH = pMonitor->m_size.y;
+        for (const auto& w : Desktop::windowState()->windows()) {
+            if (!validMapped(w) || w->m_workspace != ws) continue;
+            if (!w->isFloating()) return true;
+            const CBox box = w->getWindowMainSurfaceBox();
+            if (monW > 0.0 && monH > 0.0 && box.w >= monW * 0.90 && box.h >= monH * 0.85)
+                return true;
+        }
+        return false;
+    };
+    return checkWs(pMonitor->m_activeSpecialWorkspace) || checkWs(pMonitor->m_activeWorkspace);
+}
+
+float CShellOverlay::barFsBgFor(PHLMONITOR pMonitor) const {
+    if (!pMonitor) return 0.0f;
+    auto it = m_barFsBg.find(static_cast<int64_t>(pMonitor->m_id));
+    return (it != m_barFsBg.end()) ? it->second : 0.0f;
+}
+
 void CShellOverlay::tickAnimations(PHLMONITOR pMonitor) {
     if (!pMonitor) return;
     auto now = std::chrono::steady_clock::now();
@@ -274,7 +652,8 @@ void CShellOverlay::tickAnimations(PHLMONITOR pMonitor) {
     }
     float dt = std::chrono::duration<float>(now - m_lastAnimTime).count();
     m_lastAnimTime = now;
-    dt = m_wasAnimating ? std::clamp(dt, 0.001f, 0.05f) : std::min(std::max(dt, 0.001f), 0.006f);
+    const bool prevAnim = isAnimating();
+    dt = prevAnim ? std::clamp(dt, 0.001f, 0.05f) : std::min(std::max(dt, 0.001f), 0.006f);
     m_lastDt = dt;
 
     // Check if active workspace has any mapped windows
@@ -289,6 +668,25 @@ void CShellOverlay::tickAnimations(PHLMONITOR pMonitor) {
     }
 
     m_hasWindows = hasWindows;
+    if (auto fw = Desktop::focusState() ? Desktop::focusState()->window() : nullptr) {
+        const pid_t fpid = fw->backend().pid();
+        const auto cid = fw->backend().clientID();
+        const uint32_t fx11 = (cid.type == Desktop::View::eBackendType::WINDOW_BACKEND_X11) ? static_cast<uint32_t>(cid.id) : 0;
+        const std::string& fapp = fw->metadata().appID();
+        if (fpid != m_lastFocusPid || fx11 != m_lastFocusX11 || fapp != m_lastFocusAppId) {
+            m_lastFocusPid = fpid;
+            m_lastFocusX11 = fx11;
+            m_lastFocusAppId = fapp;
+            m_appMenu.setFocusedWindow(fpid, fx11, fapp);
+            if (m_activeAppMenu.rfind("appmenu:", 0) == 0) closePopups();
+        }
+    } else if (m_lastFocusPid != 0 || m_lastFocusX11 != 0 || !m_lastFocusAppId.empty()) {
+        m_lastFocusPid = 0;
+        m_lastFocusX11 = 0;
+        m_lastFocusAppId.clear();
+        m_appMenu.setFocusedWindow(0, 0, "");
+        if (m_activeAppMenu.rfind("appmenu:", 0) == 0) closePopups();
+    }
     if (m_dockVis <= 0.5f && m_pointerCursor) {
         g_pHyprRenderer->setCursorFromName("left_ptr", true);
         m_pointerCursor = false;
@@ -326,8 +724,18 @@ void CShellOverlay::tickAnimations(PHLMONITOR pMonitor) {
 
     m_settings.tick(dt);
     m_notifPanel.tick(dt);
+    m_powerMenu.tick(dt);
+    m_lockScreen.tick(dt);
+    m_capture.tick(dt);
     m_notifs.setOptions(m_cfg.notifDnd, m_cfg.notifSound);
     m_toastsAnim = m_notifs.tickToasts(dt);
+
+    const bool wsHasFullscreen = workspaceHasFullscreen(pMonitor);
+    float& fsBg = m_barFsBg[static_cast<int64_t>(pMonitor->m_id)];
+    const float prevFsBg = fsBg;
+    fsBg = damp(fsBg, wsHasFullscreen ? 1.0f : 0.0f, 16.0f, dt);
+    if (fsBg < 0.003f && !wsHasFullscreen) fsBg = 0.0f;
+    if (fsBg > 0.997f && wsHasFullscreen) fsBg = 1.0f;
 
     float prevBar = m_barVis, prevDock = m_dockVis, prevCcT = m_ccAnimT, prevMenu = m_menuVis, prevTip = m_tipAlpha, prevWid = m_widgetsVis;
     m_barVis = damp(m_barVis, barTarget ? 1.0f : 0.0f, 16.0f, dt);
@@ -353,6 +761,7 @@ void CShellOverlay::tickAnimations(PHLMONITOR pMonitor) {
     m_tipAlpha = damp(m_tipAlpha, (!m_dockDragging && m_hoveredDockIdx >= 0 && m_dockVis > 0.5f) ? 1.0f : 0.0f, 16.0f, dt);
 
     bool animating = (std::abs(m_barVis - prevBar) > 0.001f) ||
+                     (std::abs(fsBg - prevFsBg) > 0.001f) ||
                      (std::abs(m_dockVis - prevDock) > 0.001f) ||
                      (std::abs(m_widgetsVis - prevWid) > 0.001f) ||
                      (std::abs(m_ccAnimT - prevCcT) > 0.0005f) ||
@@ -440,7 +849,8 @@ void CShellOverlay::warmUpTextures(float scale) {
 
 bool CShellOverlay::isAnimating() const {
     return m_wasAnimating || m_dockVisualAnim || m_settings.isAnimating() ||
-           m_notifPanel.isAnimating() || m_toastsAnim || g_glassEngine.isAdaptiveAnimating();
+           m_notifPanel.isAnimating() || m_toastsAnim || g_glassEngine.isAdaptiveAnimating() ||
+           m_powerMenu.isAnimating() || m_lockScreen.isAnimating() || m_capture.isAnimating();
 }
 
 void CShellOverlay::render(Render::CRenderContext& ctx, PHLMONITOR pMonitor) {
@@ -452,23 +862,38 @@ void CShellOverlay::render(Render::CRenderContext& ctx, PHLMONITOR pMonitor) {
     const int fbH = static_cast<int>(pMonitor->m_pixelSize.y);
     const float scale = pMonitor->m_scale;
 
+    g_texCache.flushPreloaded();
+
+    if (m_capture.needsFreezeCapture()) {
+        std::vector<uint8_t> rgba;
+        if (g_glassEngine.captureFrozenFrame(curFB->getFBID(), fbW, fbH, &rgba)) {
+            m_capture.onFreezeCaptured(g_glassEngine.frozenTex(), fbW, fbH, std::move(rgba));
+        }
+    }
+
     m_dockVisualAnim = false;
     g_glassEngine.beginAdaptiveFrame(m_lastDt);
-    warmUpTextures(scale);
 
     const bool showW = (m_widgetsVis > 0.005f);
+    const bool barHasFsBg = (barFsBgFor(pMonitor) > 0.005f);
     const bool needsGlass = (m_dockVis > 0.005f || m_ccAnimT > 0.005f || m_menuVis > 0.005f ||
-                             (m_barVis > 0.005f && m_cfg.barBgMode != 0) ||
-                             m_settings.isVisible() || m_notifPanel.isVisible() || m_toastsAnim || showW);
-    if (m_barVis <= 0.005f && !needsGlass) return;
+                             (m_barVis > 0.005f && barHasFsBg) ||
+                             m_settings.isVisible() || m_notifPanel.isVisible() || m_toastsAnim || showW ||
+                             m_powerMenu.isVisible() || m_capture.isVisible());
+    if (m_barVis <= 0.005f && !needsGlass && !m_lockScreen.isVisible()) return;
     if (needsGlass) {
         if (!g_glassEngine.captureBackdrop(curFB->getFBID(), fbW, fbH)) return;
-    } else {
+    } else if (!m_lockScreen.isVisible()) {
         g_glassEngine.captureLuma(curFB->getFBID(), fbW, fbH);
     }
     if (!g_glassEngine.beginFrame(fbW, fbH)) return;
 
     auto snap = g_sysState.snapshot();
+    if (m_lockScreen.isVisible()) {
+        m_lockScreen.draw(m_cfg, snap, fbW, fbH, scale);
+        g_glassEngine.endFrame();
+        return;
+    }
     if (showW) m_widgets.draw(m_cfg, snap, fbW, fbH, scale, easeOutCubic(m_widgetsVis));
     if (m_barVis > 0.005f) drawTopBar(pMonitor, fbW, fbH, scale);
     if (m_dockVis > 0.005f) drawDock(pMonitor, fbW, fbH, scale);
@@ -477,6 +902,8 @@ void CShellOverlay::render(Render::CRenderContext& ctx, PHLMONITOR pMonitor) {
     if (m_toastsAnim) m_notifPanel.drawToasts(m_cfg, m_notifs, fbW, fbH, scale);
     if (m_notifPanel.isVisible()) m_notifPanel.drawPanel(m_cfg, snap, m_notifs, fbW, fbH, scale);
     if (m_settings.isVisible()) m_settings.draw(m_cfg, snap, fbW, fbH, scale);
+    if (m_capture.isVisible()) m_capture.draw(m_cfg, snap, fbW, fbH, scale);
+    if (m_powerMenu.isVisible()) m_powerMenu.draw(m_cfg, fbW, fbH, scale);
 
     g_glassEngine.endFrame();
 }
@@ -486,34 +913,42 @@ void CShellOverlay::drawTopBar(PHLMONITOR pMonitor, int fbW, int fbH, float scal
     const float ease = m_barVis;
     const float barH = m_cfg.barHeight * scale;
     const float barY = -barH * (1.0f - ease);
+    const float fsBg = barFsBgFor(pMonitor);
+    const float bgAlpha = ease * fsBg;
 
-    if (m_cfg.barBgMode == 1 || m_cfg.barBgMode == 2) {
+    if (bgAlpha > 0.005f) {
+        const bool dark = m_cfg.darkMode;
         SGlassParams bgp;
         bgp.x = 0.f; bgp.y = barY; bgp.w = static_cast<float>(fbW); bgp.h = barH;
         bgp.radii = {0.f, 0.f, 0.f, 0.f};
-        bgp.tintColor = m_cfg.tintRgb();
-        bgp.tintAmount = m_cfg.barTint;
-        bgp.bezel = 4.0f * scale; bgp.thickness = 4.0f * scale; bgp.ior = 1.35f; bgp.dispersion = 0.015f;
-        bgp.frost = (m_cfg.barBgMode == 1 ? m_cfg.glassFrost : 18.0f) * scale;
-        bgp.rim = 0.25f; bgp.glassPad = 0.0f; bgp.shadowAmt = 0.12f;
-        bgp.opacity = ease * m_cfg.barOpacity;
+        bgp.tintColor = dark ? std::array<float, 4>{0.0f, 0.0f, 0.0f, 1.0f}
+                             : std::array<float, 4>{1.0f, 1.0f, 1.0f, 1.0f};
+        bgp.tintAmount = 0.35f;
+        bgp.bezel = 1.0f; bgp.thickness = 0.0f; bgp.ior = 1.0f; bgp.dispersion = 0.0f;
+        bgp.frost = 18.0f * scale;
+        bgp.rim = 0.0f; bgp.saturation = 1.15f; bgp.glassPad = 0.0f; bgp.shadowAmt = 0.0f;
+        bgp.opacity = bgAlpha;
         g_glassEngine.drawGlassCard(bgp, fbW, fbH);
-    } else if (m_cfg.barBgMode == 3) {
-        SGLTex pill = g_texCache.getSolidPill(fbW - static_cast<int>(20.f * scale), static_cast<int>(barH - 4.f * scale), 12.f * scale,
-            m_cfg.darkMode ? 0.10f : 0.94f, m_cfg.darkMode ? 0.12f : 0.95f, m_cfg.darkMode ? 0.16f : 0.98f, m_cfg.barOpacity * 0.72f);
-        if (pill.id) g_glassEngine.drawTextureQuad(pill.id, 10.f * scale, barY + 2.f * scale, static_cast<float>(fbW) - 20.f * scale, barH - 4.f * scale, fbW, fbH, ease);
+
+        const float washRgb = dark ? 0.0f : 1.0f;
+        const float washA = (dark ? 0.68f : 0.74f) * m_cfg.barOpacity * bgAlpha;
+        g_glassEngine.drawSolidRect(0.f, barY, static_cast<float>(fbW), barH,
+                                    washRgb, washRgb, washRgb, washA, fbW, fbH);
+        const float lineRgb = dark ? 1.0f : 0.0f;
+        const float lineA = (dark ? 0.10f : 0.12f) * bgAlpha;
+        g_glassEngine.drawSolidRect(0.f, barY + barH - 1.f, static_cast<float>(fbW), 1.f,
+                                    lineRgb, lineRgb, lineRgb, lineA, fbW, fbH);
     }
 
+    const float fsInk = m_cfg.darkMode ? 0.0f : fsBg;
     auto barInk = [&](const std::string& id, float x, float w) -> float {
-        if (m_cfg.barBgMode == 3) {
-            float luma = m_cfg.darkMode ? 0.12f : 0.95f;
-            std::array<float, 4> tc = {luma, luma, luma, 1.0f};
-            return g_glassEngine.adaptiveInk(id, x, 0.0f, w, barH, fbW, fbH, tc, m_cfg.barOpacity * 0.72f);
+        if (fsBg >= 0.995f) return m_cfg.darkMode ? 0.0f : 1.0f;
+        float baseInk = g_glassEngine.adaptiveInk(id, x, 0.0f, w, barH, fbW, fbH);
+        if (fsBg > 0.005f) {
+            const float targetInk = m_cfg.darkMode ? 0.0f : 1.0f;
+            return baseInk + (targetInk - baseInk) * fsBg;
         }
-        if (m_cfg.barBgMode == 1 || m_cfg.barBgMode == 2) {
-            return g_glassEngine.adaptiveInk(id, x, 0.0f, w, barH, fbW, fbH, m_cfg.tintRgb(), m_cfg.barTint);
-        }
-        return g_glassEngine.adaptiveInk(id, x, 0.0f, w, barH, fbW, fbH);
+        return baseInk;
     };
 
     const float pad = 16.0f * scale;
@@ -532,20 +967,29 @@ void CShellOverlay::drawTopBar(PHLMONITOR pMonitor, int fbW, int fbH, float scal
     std::string appName = focusWin ? CSystemState::cleanAppName(focusWin->metadata().appID()) : "Finder";
     SGLTex appTex = g_texCache.getText(appName, "SF Pro Text Bold 10", 1.f, 1.f, 1.f, 0.98f, true);
     if (appTex.id) {
-        g_glassEngine.drawTextureQuad(appTex.id, lx, barY + (barH - appTex.h) * 0.5f, static_cast<float>(appTex.w), static_cast<float>(appTex.h), fbW, fbH, ease);
+        g_glassEngine.drawTextureQuad(appTex.id, lx, barY + (barH - appTex.h) * 0.5f, static_cast<float>(appTex.w), static_cast<float>(appTex.h), fbW, fbH, ease, fsInk);
         lx += appTex.w + 14.0f * scale;
     }
 
-    const std::pair<const char*, const char*> menus[] = {
-        {"file", "File"}, {"edit", "Edit"}, {"view", "View"}, {"window", "Window"}, {"help", "Help"}
-    };
-    for (auto& [key, label] : menus) {
-        SGLTex mt = g_texCache.getText(label, "SF Pro Text Medium 10", 1.f, 1.f, 1.f, 0.92f, true);
-        if (mt.id) {
-            g_glassEngine.drawTextureQuad(mt.id, lx, barY + (barH - mt.h) * 0.5f, static_cast<float>(mt.w), static_cast<float>(mt.h), fbW, fbH, ease);
-            m_barHits.push_back({lx - 4, 0, mt.w + 8.f, barH, std::string("menu:") + key});
-            lx += mt.w + 12.0f * scale;
+    m_cachedAppMenu = m_appMenu.snapshot();
+    m_activeMenus = (m_cachedAppMenu.isLive && !m_cachedAppMenu.menus.empty())
+        ? m_cachedAppMenu.menus
+        : buildAppMenusForClass(focusWin ? focusWin->metadata().appID() : "");
+    const float maxMenuX = static_cast<float>(fbW) * 0.5f - 120.0f * scale;
+    const size_t nMenus = std::min<size_t>(m_activeMenus.size(), 10);
+    for (size_t i = 0; i < nMenus; ++i) {
+        const auto& tm = m_activeMenus[i];
+        SGLTex mt = g_texCache.getText(tm.label, "SF Pro Text Medium 10", 1.f, 1.f, 1.f, 0.92f, true);
+        if (!mt.id) continue;
+        if (lx + mt.w >= maxMenuX) break;
+        const std::string id = "appmenu:" + std::to_string(i);
+        if (m_activeAppMenu == id) {
+            SGLTex hi = g_texCache.getSolidPill(static_cast<int>(mt.w + 12.f * scale), static_cast<int>(20.f * scale), 6.f * scale, 1.f, 1.f, 1.f, 0.22f);
+            if (hi.id) g_glassEngine.drawTextureQuad(hi.id, lx - 6.f * scale, barY + (barH - 20.f * scale) * 0.5f, mt.w + 12.f * scale, 20.f * scale, fbW, fbH, ease, fsInk);
         }
+        g_glassEngine.drawTextureQuad(mt.id, lx, barY + (barH - mt.h) * 0.5f, static_cast<float>(mt.w), static_cast<float>(mt.h), fbW, fbH, ease, fsInk);
+        m_barHits.push_back({lx - 6.f * scale, 0, mt.w + 12.f * scale, barH, id});
+        lx += mt.w + 12.0f * scale;
     }
 
     // Workspaces Pills
@@ -576,9 +1020,9 @@ void CShellOverlay::drawTopBar(PHLMONITOR pMonitor, int fbW, int fbH, float scal
             float py = barY + (barH - ph) * 0.5f;
             SGLTex pill = g_texCache.getSolidPill(static_cast<int>(pw), static_cast<int>(ph), 9.f * scale,
                 isAct ? 0.04f : 1.f, isAct ? 0.52f : 1.f, 1.f, isAct ? 0.92f : (hasWin ? 0.24f : 0.10f));
-            if (pill.id) g_glassEngine.drawTextureQuad(pill.id, lx, py, pw, ph, fbW, fbH, ease);
+            if (pill.id) g_glassEngine.drawTextureQuad(pill.id, lx, py, pw, ph, fbW, fbH, ease, isAct ? 0.0f : fsInk);
             SGLTex wt = g_texCache.getText(std::to_string(ws), isAct ? "SF Pro Text Bold 8" : "SF Pro Text 8", 1, 1, 1, isAct ? 1.f : (hasWin ? 0.92f : 0.55f), false);
-            if (wt.id) g_glassEngine.drawTextureQuad(wt.id, lx + (pw - wt.w) * 0.5f, py + (ph - wt.h) * 0.5f, (float)wt.w, (float)wt.h, fbW, fbH, ease);
+            if (wt.id) g_glassEngine.drawTextureQuad(wt.id, lx + (pw - wt.w) * 0.5f, py + (ph - wt.h) * 0.5f, (float)wt.w, (float)wt.h, fbW, fbH, ease, isAct ? 0.0f : fsInk);
             m_barHits.push_back({lx, 0, pw, barH, "ws:" + std::to_string(ws)});
             lx += pw + 4.0f * scale;
         }
@@ -592,7 +1036,7 @@ void CShellOverlay::drawTopBar(PHLMONITOR pMonitor, int fbW, int fbH, float scal
         SGLTex cTex = g_texCache.getText(centerStr, "SF Pro Text Medium 10", 1.f, 1.f, 1.f, 0.96f, true);
         if (cTex.id) {
             float cx = (fbW - cTex.w) * 0.5f;
-            g_glassEngine.drawTextureQuad(cTex.id, cx, barY + (barH - cTex.h) * 0.5f, static_cast<float>(cTex.w), static_cast<float>(cTex.h), fbW, fbH, ease);
+            g_glassEngine.drawTextureQuad(cTex.id, cx, barY + (barH - cTex.h) * 0.5f, static_cast<float>(cTex.w), static_cast<float>(cTex.h), fbW, fbH, ease, fsInk);
             m_barHits.push_back({cx - 10.f, 0, cTex.w + 20.f, barH, "notif"});
         }
     }
@@ -606,7 +1050,7 @@ void CShellOverlay::drawTopBar(PHLMONITOR pMonitor, int fbW, int fbH, float scal
         if (!bellTex.id) bellTex = g_texCache.getText("●", "SF Pro Text 9", 1.f, 1.f, 1.f, 0.92f, true);
         if (bellTex.id) {
             rx -= bellTex.w;
-            g_glassEngine.drawTextureQuad(bellTex.id, rx, barY + (barH - bellTex.h) * 0.5f, static_cast<float>(bellTex.w), static_cast<float>(bellTex.h), fbW, fbH, ease);
+            g_glassEngine.drawTextureQuad(bellTex.id, rx, barY + (barH - bellTex.h) * 0.5f, static_cast<float>(bellTex.w), static_cast<float>(bellTex.h), fbW, fbH, ease, fsInk);
             if (m_notifs.unreadCount() > 0) {
                 SGLTex dot = g_texCache.getSolidPill(6, 6, 3.f, 0.04f, 0.52f, 1.f, 1.f);
                 if (dot.id) g_glassEngine.drawTextureQuad(dot.id, rx + bellTex.w - 4.f, barY + 6.f * scale, 6.f, 6.f, fbW, fbH, ease);
@@ -620,7 +1064,7 @@ void CShellOverlay::drawTopBar(PHLMONITOR pMonitor, int fbW, int fbH, float scal
     SGLTex ccTex = g_texCache.getControlCenterIcon(ccW, ccH);
     if (ccTex.id) {
         rx -= ccW;
-        g_glassEngine.drawTextureQuad(ccTex.id, rx, barY + (barH - ccH) * 0.5f, static_cast<float>(ccW), static_cast<float>(ccH), fbW, fbH, ease);
+        g_glassEngine.drawTextureQuad(ccTex.id, rx, barY + (barH - ccH) * 0.5f, static_cast<float>(ccW), static_cast<float>(ccH), fbW, fbH, ease, fsInk);
         m_barHits.push_back({rx - 5, 0, ccW + 10.f, barH, "cc"});
         rx -= 12.0f * scale;
     }
@@ -629,7 +1073,7 @@ void CShellOverlay::drawTopBar(PHLMONITOR pMonitor, int fbW, int fbH, float scal
     SGLTex spTex = g_texCache.getSvgTinted(resolveIcon("system-search.svg", "/usr/share/icons/MacTahoe/status/16/system-search.svg"), spS, spS, 1.f, 1.f, 1.f, 0.94f);
     if (spTex.id) {
         rx -= spS;
-        g_glassEngine.drawTextureQuad(spTex.id, rx, barY + (barH - spS) * 0.5f, static_cast<float>(spS), static_cast<float>(spS), fbW, fbH, ease);
+        g_glassEngine.drawTextureQuad(spTex.id, rx, barY + (barH - spS) * 0.5f, static_cast<float>(spS), static_cast<float>(spS), fbW, fbH, ease, fsInk);
         m_barHits.push_back({rx - 5, 0, spS + 10.f, barH, "spotlight"});
         rx -= 12.0f * scale;
     }
@@ -639,8 +1083,8 @@ void CShellOverlay::drawTopBar(PHLMONITOR pMonitor, int fbW, int fbH, float scal
     if (kbPill.id && kbTxt.id) {
         rx -= kbPill.w;
         float py = barY + (barH - kbPill.h) * 0.5f;
-        g_glassEngine.drawTextureQuad(kbPill.id, rx, py, static_cast<float>(kbPill.w), static_cast<float>(kbPill.h), fbW, fbH, ease);
-        g_glassEngine.drawTextureQuad(kbTxt.id, rx + (kbPill.w - kbTxt.w) * 0.5f, py + (kbPill.h - kbTxt.h) * 0.5f, static_cast<float>(kbTxt.w), static_cast<float>(kbTxt.h), fbW, fbH, ease);
+        g_glassEngine.drawTextureQuad(kbPill.id, rx, py, static_cast<float>(kbPill.w), static_cast<float>(kbPill.h), fbW, fbH, ease, fsInk);
+        g_glassEngine.drawTextureQuad(kbTxt.id, rx + (kbPill.w - kbTxt.w) * 0.5f, py + (kbPill.h - kbTxt.h) * 0.5f, static_cast<float>(kbTxt.w), static_cast<float>(kbTxt.h), fbW, fbH, ease, fsInk);
         m_barHits.push_back({rx - 4, 0, kbPill.w + 8.f, barH, "kb"});
         rx -= 12.0f * scale;
     }
@@ -649,7 +1093,7 @@ void CShellOverlay::drawTopBar(PHLMONITOR pMonitor, int fbW, int fbH, float scal
     SGLTex wfTex = g_texCache.getSvgTinted(resolveIcon("network-wireless-connected.svg", "/usr/share/icons/MacTahoe/status/16/network-wireless-connected.svg"), wfS, wfS, 1.f, 1.f, 1.f, snap.wifiEnabled ? 0.95f : 0.45f);
     if (wfTex.id) {
         rx -= wfS;
-        g_glassEngine.drawTextureQuad(wfTex.id, rx, barY + (barH - wfS) * 0.5f, static_cast<float>(wfS), static_cast<float>(wfS), fbW, fbH, ease);
+        g_glassEngine.drawTextureQuad(wfTex.id, rx, barY + (barH - wfS) * 0.5f, static_cast<float>(wfS), static_cast<float>(wfS), fbW, fbH, ease, fsInk);
         m_barHits.push_back({rx - 4, 0, wfS + 8.f, barH, "cc"});
         rx -= 10.0f * scale;
     }
@@ -658,8 +1102,24 @@ void CShellOverlay::drawTopBar(PHLMONITOR pMonitor, int fbW, int fbH, float scal
     SGLTex sndTex = g_texCache.getSvgTinted(resolveIcon("audio-volume-high.svg", "/usr/share/icons/MacTahoe/status/16/audio-volume-high.svg"), sndS, sndS, 1.f, 1.f, 1.f, snap.muted ? 0.45f : 0.95f);
     if (sndTex.id) {
         rx -= sndS;
-        g_glassEngine.drawTextureQuad(sndTex.id, rx, barY + (barH - sndS) * 0.5f, static_cast<float>(sndS), static_cast<float>(sndS), fbW, fbH, ease);
+        g_glassEngine.drawTextureQuad(sndTex.id, rx, barY + (barH - sndS) * 0.5f, static_cast<float>(sndS), static_cast<float>(sndS), fbW, fbH, ease, fsInk);
         m_barHits.push_back({rx - 4, 0, sndS + 8.f, barH, "cc"});
+        rx -= 12.0f * scale;
+    }
+
+    if (snap.isRecording) {
+        char recBuf[32];
+        std::snprintf(recBuf, sizeof(recBuf), "● REC %02d:%02d  ■", snap.recSeconds / 60, snap.recSeconds % 60);
+        SGLTex recTxt = g_texCache.getText(recBuf, "SF Pro Text Bold 8", 1.f, 1.f, 1.f, 0.98f, false);
+        if (recTxt.id) {
+            float rw = recTxt.w + 16.f * scale, rh = 18.f * scale;
+            rx -= rw;
+            float ry = barY + (barH - rh) * 0.5f;
+            SGLTex recPill = g_texCache.getSolidPill(static_cast<int>(rw), static_cast<int>(rh), rh * 0.5f, 0.92f, 0.22f, 0.26f, 0.92f);
+            if (recPill.id) g_glassEngine.drawTextureQuad(recPill.id, rx, ry, rw, rh, fbW, fbH, ease);
+            g_glassEngine.drawTextureQuad(recTxt.id, rx + 8.f * scale, ry + (rh - recTxt.h) * 0.5f, (float)recTxt.w, (float)recTxt.h, fbW, fbH, ease);
+            m_barHits.push_back({rx, 0, rw, barH, "stop_rec"});
+        }
     }
 }
 
@@ -1045,6 +1505,18 @@ void CShellOverlay::drawControlCenter(PHLMONITOR, int fbW, int fbH, float scale)
         if (trBg.id) g_glassEngine.drawTextureQuad(trBg.id, bx + 14, slY2 + 38, trW, 6, fbW, fbH, r4);
         if (trFg.id) g_glassEngine.drawTextureQuad(trFg.id, bx + 14, slY2 + 38, std::max(8.f, trW * snap.volumePct / 100.f), 6, fbW, fbH, r4);
         if (knob.id) g_glassEngine.drawTextureQuad(knob.id, bx + 14 + (trW - 20) * (snap.volumePct / 100.f), slY2 + 33, 20, 16, fbW, fbH, r4);
+
+        // Row 5: Power Strip (Lock | Sleep | Log Out | Restart | Shut Down)
+        const float pwY = slY2 + 72.f * scale;
+        drawGlass(bx, pwY, pw, 48.f * scale, 20.f * scale, r4);
+        const float pTileW = (pw - 24.f * scale) / 5.f;
+        const char* pHits[5] = {"pwr_lock", "pwr_sleep", "pwr_logout", "pwr_reboot", "pwr_shutdown"};
+        for (int i = 0; i < 5; ++i) {
+            float tx = bx + 12.f * scale + i * pTileW;
+            SGLTex pIco = g_texCache.getPowerIcon(i, static_cast<int>(18.f * scale));
+            if (pIco.id) g_glassEngine.drawTextureQuad(pIco.id, tx + (pTileW - 18.f * scale) * 0.5f, pwY + 15.f * scale, 18.f * scale, 18.f * scale, fbW, fbH, r4);
+            m_ccHits.push_back({tx, pwY, pTileW, 48.f * scale, pHits[i]});
+        }
     }
 
     // GNOME-style Inline Expandable Drawer
@@ -1103,7 +1575,126 @@ void CShellOverlay::drawControlCenter(PHLMONITOR, int fbW, int fbH, float scale)
 
 void CShellOverlay::drawDropdownMenu(PHLMONITOR pMonitor, int fbW, int fbH, float scale) {
     m_menuHits.clear();
+    m_submenuHits.clear();
     const float ease = easeOutCubic(m_menuVis);
+
+    if (m_activeAppMenu.rfind("appmenu:", 0) == 0) {
+        size_t menuIdx = 0;
+        try { menuIdx = std::stoul(m_activeAppMenu.substr(8)); } catch (...) { return; }
+        if (menuIdx >= m_activeMenus.size()) return;
+        const auto& items = m_activeMenus[menuIdx].items;
+        if (items.empty()) return;
+
+        float maxTW = 140.0f * scale;
+        for (const auto& it : items) {
+            if (it.isSep) continue;
+            SGLTex t = g_texCache.getText(it.label, "SF Pro Text Medium 10", 1, 1, 1, 0.96f, false);
+            float rw = static_cast<float>(t.w);
+            if (!it.shortcut.empty()) {
+                SGLTex st = g_texCache.getText(it.shortcut, "SF Pro Text 9", 1, 1, 1, 0.6f, false);
+                rw += static_cast<float>(st.w) + 20.0f * scale;
+            } else if (it.hasSubmenu) {
+                rw += 16.0f * scale;
+            }
+            maxTW = std::max(maxTW, rw);
+        }
+        const float mw = std::clamp(maxTW + 52.0f * scale, 210.0f * scale, 340.0f * scale);
+        float mh = 12.0f * scale;
+        for (const auto& it : items) mh += it.isSep ? (9.0f * scale) : (26.0f * scale);
+
+        const float mx = std::clamp(m_menuPopupX * scale, 8.0f * scale, static_cast<float>(fbW) - mw - 8.0f * scale);
+        const float my = m_menuPopupY * scale - 6.0f * scale * (1.0f - ease);
+
+        SGlassParams gp;
+        gp.x = mx; gp.y = my; gp.w = mw; gp.h = mh;
+        gp.radii = {14.f * scale, 14.f * scale, 14.f * scale, 14.f * scale};
+        gp.tintColor = m_cfg.darkMode ? std::array<float, 4>{0.18f, 0.20f, 0.26f, 1.f} : std::array<float, 4>{0.95f, 0.96f, 0.99f, 1.f};
+        gp.tintAmount = m_cfg.glassTint; gp.bezel = m_cfg.glassBezel * scale; gp.thickness = m_cfg.glassThickness * scale;
+        gp.ior = m_cfg.glassIor; gp.dispersion = m_cfg.glassDispersion; gp.frost = m_cfg.glassFrost * scale; gp.rim = m_cfg.glassRim;
+        gp.saturation = m_cfg.glassSaturation; gp.glassPad = 10.f * scale; gp.shadowAmt = m_cfg.glassShadow; gp.opacity = ease;
+        g_glassEngine.drawGlassCard(gp, fbW, fbH);
+
+        const float localMX = static_cast<float>((m_mousePos.x - pMonitor->m_position.x) * scale);
+        const float localMY = static_cast<float>((m_mousePos.y - pMonitor->m_position.y) * scale);
+
+        float cy = my + 6.0f * scale;
+        float subY = cy;
+        for (size_t i = 0; i < items.size(); ++i) {
+            const auto& it = items[i];
+            if (it.isSep) {
+                SGLTex sep = g_texCache.getSolidPill(static_cast<int>(mw - 20), 1, 0.f, 1, 1, 1, 0.16f);
+                if (sep.id) g_glassEngine.drawTextureQuad(sep.id, mx + 10, cy + 4.f * scale, mw - 20, 1, fbW, fbH, ease);
+                cy += 9.0f * scale;
+                continue;
+            }
+            bool hov = it.enabled && (localMX >= mx && localMX <= mx + mw && localMY >= cy && localMY <= cy + 26.f * scale);
+            if (hov) {
+                SGLTex hi = g_texCache.getSolidPill(static_cast<int>(mw - 12), static_cast<int>(24.f * scale), 7.f, 0.04f, 0.52f, 1.f, 0.85f);
+                if (hi.id) g_glassEngine.drawTextureQuad(hi.id, mx + 6, cy + 1.f * scale, mw - 12, 24.f * scale, fbW, fbH, ease);
+                if (it.hasSubmenu && !it.children.empty()) {
+                    m_hoveredSubIdx = static_cast<int>(i);
+                    subY = cy;
+                }
+            }
+            const float ta = it.enabled ? 0.96f : 0.38f;
+            SGLTex txt = g_texCache.getText(it.label, "SF Pro Text Medium 10", 1, 1, 1, ta, false);
+            if (txt.id) {
+                g_glassEngine.drawTextureQuad(txt.id, mx + 14, cy + (26.f * scale - txt.h) * 0.5f, static_cast<float>(txt.w), static_cast<float>(txt.h), fbW, fbH, ease);
+            }
+            if (it.hasSubmenu) {
+                SGLTex arr = g_texCache.getText("›", "SF Pro Text Bold 11", 1, 1, 1, ta * 0.85f, false);
+                if (arr.id) g_glassEngine.drawTextureQuad(arr.id, mx + mw - 16.f * scale - arr.w, cy + (26.f * scale - arr.h) * 0.5f, static_cast<float>(arr.w), static_cast<float>(arr.h), fbW, fbH, ease);
+            } else if (!it.shortcut.empty()) {
+                SGLTex st = g_texCache.getText(it.shortcut, "SF Pro Text 9", 1, 1, 1, ta * 0.62f, false);
+                if (st.id) g_glassEngine.drawTextureQuad(st.id, mx + mw - 14.f * scale - st.w, cy + (26.f * scale - st.h) * 0.5f, static_cast<float>(st.w), static_cast<float>(st.h), fbW, fbH, ease);
+            }
+            if (it.enabled) {
+                m_menuHits.push_back({mx, cy, mw, 26.f * scale, "live:" + std::to_string(menuIdx) + ":" + std::to_string(i)});
+            }
+            cy += 26.0f * scale;
+        }
+
+        if (m_hoveredSubIdx >= 0 && static_cast<size_t>(m_hoveredSubIdx) < items.size() &&
+            items[m_hoveredSubIdx].hasSubmenu && !items[m_hoveredSubIdx].children.empty()) {
+            const auto& subs = items[m_hoveredSubIdx].children;
+            const float smw = 220.0f * scale;
+            float smh = 12.0f * scale;
+            for (const auto& sit : subs) smh += sit.isSep ? (9.0f * scale) : (26.0f * scale);
+            float smx = mx + mw + 4.0f * scale;
+            if (smx + smw > static_cast<float>(fbW) - 8.0f * scale) smx = mx - smw - 4.0f * scale;
+            float smy = std::clamp(subY - 6.0f * scale, 34.0f * scale, static_cast<float>(fbH) - smh - 8.0f * scale);
+
+            SGlassParams sgp = gp;
+            sgp.x = smx; sgp.y = smy; sgp.w = smw; sgp.h = smh;
+            g_glassEngine.drawGlassCard(sgp, fbW, fbH);
+
+            float scy = smy + 6.0f * scale;
+            for (size_t j = 0; j < subs.size(); ++j) {
+                const auto& sit = subs[j];
+                if (sit.isSep) {
+                    SGLTex sep = g_texCache.getSolidPill(static_cast<int>(smw - 20), 1, 0.f, 1, 1, 1, 0.16f);
+                    if (sep.id) g_glassEngine.drawTextureQuad(sep.id, smx + 10, scy + 4.f * scale, smw - 20, 1, fbW, fbH, ease);
+                    scy += 9.0f * scale;
+                    continue;
+                }
+                bool shov = sit.enabled && (localMX >= smx && localMX <= smx + smw && localMY >= scy && localMY <= scy + 26.f * scale);
+                if (shov) {
+                    SGLTex hi = g_texCache.getSolidPill(static_cast<int>(smw - 12), static_cast<int>(24.f * scale), 7.f, 0.04f, 0.52f, 1.f, 0.85f);
+                    if (hi.id) g_glassEngine.drawTextureQuad(hi.id, smx + 6, scy + 1.f * scale, smw - 12, 24.f * scale, fbW, fbH, ease);
+                }
+                SGLTex txt = g_texCache.getText(sit.label, "SF Pro Text Medium 10", 1, 1, 1, sit.enabled ? 0.96f : 0.38f, false);
+                if (txt.id) {
+                    g_glassEngine.drawTextureQuad(txt.id, smx + 14, scy + (26.f * scale - txt.h) * 0.5f, static_cast<float>(txt.w), static_cast<float>(txt.h), fbW, fbH, ease);
+                }
+                if (sit.enabled) {
+                    m_submenuHits.push_back({smx, scy, smw, 26.f * scale, "livesub:" + std::to_string(menuIdx) + ":" + std::to_string(m_hoveredSubIdx) + ":" + std::to_string(j)});
+                }
+                scy += 26.0f * scale;
+            }
+        }
+        return;
+    }
+
     const auto items = currentMenuItems();
     const float mw = 232.0f * scale;
     float mh = 12.0f * scale;
@@ -1152,6 +1743,59 @@ void CShellOverlay::onMouseMove(Vector2D pos) {
     m_mousePos = pos;
     auto mon = Desktop::focusState()->monitor();
     if (!mon) return;
+    if (m_lockScreen.isLocked()) {
+        m_lockScreen.onMouseMove(static_cast<float>((pos.x - mon->m_position.x) * mon->m_scale),
+                                 static_cast<float>((pos.y - mon->m_position.y) * mon->m_scale));
+        g_pHyprRenderer->damageMonitor(mon);
+        return;
+    }
+    if (m_powerMenu.isOpen()) {
+        m_powerMenu.onMouseMove(static_cast<float>((pos.x - mon->m_position.x) * mon->m_scale),
+                                static_cast<float>((pos.y - mon->m_position.y) * mon->m_scale));
+        g_pHyprRenderer->damageMonitor(mon);
+        return;
+    }
+    if (m_capture.isOpen()) {
+        m_capture.onMouseMove(static_cast<float>((pos.x - mon->m_position.x) * mon->m_scale),
+                              static_cast<float>((pos.y - mon->m_position.y) * mon->m_scale));
+        g_pHyprRenderer->damageMonitor(mon);
+        return;
+    }
+    if (m_barVis > 0.5f && (m_appleMenuOpen || m_activeAppMenu.rfind("appmenu:", 0) == 0 ||
+        m_activeAppMenu == "file" || m_activeAppMenu == "edit" || m_activeAppMenu == "view" ||
+        m_activeAppMenu == "window" || m_activeAppMenu == "help")) {
+        const float lmx = static_cast<float>((pos.x - mon->m_position.x) * mon->m_scale);
+        const float lmy = static_cast<float>((pos.y - mon->m_position.y) * mon->m_scale);
+        if (lmy <= m_cfg.barHeight * mon->m_scale) {
+            for (const auto& h : m_barHits) {
+                if (lmx >= h.x && lmx <= h.x + h.w && lmy >= h.y && lmy <= h.y + h.h) {
+                    if (h.id == "apple" && !m_appleMenuOpen) {
+                        closePopups();
+                        m_appleMenuOpen = true;
+                        m_menuPopupX = 14.f;
+                        m_menuPopupY = 34.f;
+                    } else if (h.id.rfind("appmenu:", 0) == 0 && m_activeAppMenu != h.id) {
+                        closePopups();
+                        m_activeAppMenu = h.id;
+                        m_menuPopupX = h.x / mon->m_scale;
+                        m_menuPopupY = 34.f;
+                        try {
+                            size_t idx = std::stoul(h.id.substr(8));
+                            if (m_cachedAppMenu.isLive && idx < m_cachedAppMenu.menus.size()) {
+                                m_appMenu.requestAboutToShow(m_cachedAppMenu.menus[idx].id);
+                            }
+                        } catch (...) {}
+                    } else if (h.id.rfind("menu:", 0) == 0 && m_activeAppMenu != h.id.substr(5)) {
+                        closePopups();
+                        m_activeAppMenu = h.id.substr(5);
+                        m_menuPopupX = h.x / mon->m_scale;
+                        m_menuPopupY = 34.f;
+                    }
+                    break;
+                }
+            }
+        }
+    }
     if (m_dockPressIdx >= 0) {
         const float mx = static_cast<float>((pos.x - mon->m_position.x) * mon->m_scale);
         const float my = static_cast<float>((pos.y - mon->m_position.y) * mon->m_scale);
@@ -1241,6 +1885,13 @@ void CShellOverlay::onMouseMove(Vector2D pos) {
 void CShellOverlay::onMouseAxis(Event::SCallbackInfo& info, IPointer::SAxisEvent e) {
     auto mon = Desktop::focusState()->monitor();
     if (!mon) return;
+    if (m_lockScreen.isLocked()) { info.cancelled = true; return; }
+    if (m_capture.isOpen()) {
+        m_capture.onMouseAxis(static_cast<float>(e.delta));
+        info.cancelled = true;
+        g_pHyprRenderer->damageMonitor(mon);
+        return;
+    }
     if (m_settings.isOpen()) {
         const float mx = static_cast<float>((m_mousePos.x - mon->m_position.x) * mon->m_scale);
         const float my = static_cast<float>((m_mousePos.y - mon->m_position.y) * mon->m_scale);
@@ -1260,6 +1911,29 @@ void CShellOverlay::onMouseAxis(Event::SCallbackInfo& info, IPointer::SAxisEvent
 void CShellOverlay::onMouseButton(Event::SCallbackInfo& info, IPointer::SButtonEvent e) {
     auto mon = Desktop::focusState()->monitor();
     if (!mon) return;
+    const float scale = mon->m_scale;
+    const float mx = static_cast<float>((m_mousePos.x - mon->m_position.x) * scale);
+    const float my = static_cast<float>((m_mousePos.y - mon->m_position.y) * scale);
+    const bool pressed = (e.state == WL_POINTER_BUTTON_STATE_PRESSED);
+    if (m_lockScreen.isLocked()) {
+        info.cancelled = true;
+        m_lockScreen.onMouseButton(mx, my, pressed);
+        g_pHyprRenderer->damageMonitor(mon);
+        return;
+    }
+    if (m_powerMenu.isOpen()) {
+        info.cancelled = true;
+        m_powerMenu.onMouseButton(mx, my, pressed);
+        g_pHyprRenderer->damageMonitor(mon);
+        return;
+    }
+    if (m_capture.isOpen()) {
+        info.cancelled = true;
+        bool shiftHeld = g_pInputManager && (g_pInputManager->getModsFromAllKBs() & Input::eKeyboardModifiers::HL_MODIFIER_SHIFT);
+        m_capture.onMouseButton(g_sysState.snapshot(), mx, my, static_cast<int>(e.button), pressed, shiftHeld);
+        g_pHyprRenderer->damageMonitor(mon);
+        return;
+    }
     if (m_settings.isOpen()) {
         const float mx = static_cast<float>((m_mousePos.x - mon->m_position.x) * mon->m_scale);
         const float my = static_cast<float>((m_mousePos.y - mon->m_position.y) * mon->m_scale);
@@ -1308,9 +1982,6 @@ void CShellOverlay::onMouseButton(Event::SCallbackInfo& info, IPointer::SButtonE
         return;
     }
 
-    const float scale = mon->m_scale;
-    const float mx = static_cast<float>((m_mousePos.x - mon->m_position.x) * scale);
-    const float my = static_cast<float>((m_mousePos.y - mon->m_position.y) * scale);
     auto hitTest = [&](const std::vector<SRectHit>& list, std::string& outId) {
         for (const auto& h : list) {
             if (mx >= h.x && mx <= h.x + h.w && my >= h.y && my <= h.y + h.h) {
@@ -1321,12 +1992,68 @@ void CShellOverlay::onMouseButton(Event::SCallbackInfo& info, IPointer::SButtonE
         return false;
     };
 
+    auto activateAppEntry = [&](const SAppMenuEntry& ent) {
+        if (!ent.shellCmd.empty()) {
+            if (ent.shellCmd == "internal:dark") { m_cfg.darkMode = !m_cfg.darkMode; m_cfg.save(); }
+            else if (ent.shellCmd == "internal:settings") toggleSettings();
+            else CSystemState::spawnDetached(ent.shellCmd);
+        } else {
+            m_appMenu.activateEntry(ent);
+        }
+    };
+
     std::string id;
+    if (!m_activeAppMenu.empty() && m_activeAppMenu.rfind("appmenu:", 0) == 0 && hitTest(m_submenuHits, id)) {
+        info.cancelled = true;
+        if (id.rfind("livesub:", 0) == 0) {
+            size_t p1 = id.find(':', 8), p2 = (p1 != std::string::npos) ? id.find(':', p1 + 1) : std::string::npos;
+            if (p1 != std::string::npos && p2 != std::string::npos) {
+                try {
+                    size_t mi = std::stoul(id.substr(8, p1 - 8));
+                    size_t ii = std::stoul(id.substr(p1 + 1, p2 - p1 - 1));
+                    size_t si = std::stoul(id.substr(p2 + 1));
+                    if (mi < m_activeMenus.size() && ii < m_activeMenus[mi].items.size() &&
+                        si < m_activeMenus[mi].items[ii].children.size()) {
+                        activateAppEntry(m_activeMenus[mi].items[ii].children[si]);
+                    }
+                } catch (...) {}
+            }
+        }
+        closePopups();
+        g_pHyprRenderer->damageMonitor(mon);
+        return;
+    }
+
     if ((m_appleMenuOpen || !m_activeAppMenu.empty()) && hitTest(m_menuHits, id)) {
         info.cancelled = true;
+        if (id.rfind("live:", 0) == 0) {
+            size_t p1 = id.find(':', 5);
+            if (p1 != std::string::npos) {
+                try {
+                    size_t mi = std::stoul(id.substr(5, p1 - 5));
+                    size_t ii = std::stoul(id.substr(p1 + 1));
+                    if (mi < m_activeMenus.size() && ii < m_activeMenus[mi].items.size()) {
+                        activateAppEntry(m_activeMenus[mi].items[ii]);
+                    }
+                } catch (...) {}
+            }
+            closePopups();
+            g_pHyprRenderer->damageMonitor(mon);
+            return;
+        }
         closePopups();
         if (id == "internal:dark") { m_cfg.darkMode = !m_cfg.darkMode; m_cfg.save(); }
         else if (id == "internal:settings") toggleSettings();
+        else if (id == "internal:about") { m_settings.openTab(9); }
+        else if (id == "internal:capture") { openCapture(ECaptureStartMode::Default); }
+        else if (id == "internal:record") { toggleRecord(); }
+        else if (id == "internal:colorpicker") { openCapture(ECaptureStartMode::ColorPicker); }
+        else if (id == "internal:recordly") { CSystemState::spawnDetached(CSystemState::homeDir() + "/.local/bin/goldengate-capture --recordly"); }
+        else if (id == "internal:lock") { lockScreen(); }
+        else if (id == "internal:power:suspend") { lockScreen(); CSystemState::spawnDetached("systemctl suspend"); }
+        else if (id == "internal:power:logout") { m_powerMenu.openConfirm(EPowerAction::Logout); }
+        else if (id == "internal:power:reboot") { m_powerMenu.openConfirm(EPowerAction::Reboot); }
+        else if (id == "internal:power:shutdown") { m_powerMenu.openConfirm(EPowerAction::Shutdown); }
         else CSystemState::spawnDetached(id);
         g_pHyprRenderer->damageMonitor(mon);
         return;
@@ -1389,7 +2116,12 @@ void CShellOverlay::onMouseButton(Event::SCallbackInfo& info, IPointer::SButtonE
         else if (id == "play") CSystemState::spawnDetached("playerctl play-pause");
         else if (id == "next") CSystemState::spawnDetached("playerctl next");
         else if (id == "mission") { closePopups(); CSystemState::spawnDetached("hyprctl dispatch hyprexpo:expo toggle || hyprctl dispatch hymission:toggle"); }
-        else if (id == "shot") { closePopups(); CSystemState::spawnDetached("grim -g \"$(slurp)\" - | wl-copy"); }
+        else if (id == "shot") { openCapture(ECaptureStartMode::Default); }
+        else if (id == "pwr_lock") { lockScreen(); }
+        else if (id == "pwr_sleep") { lockScreen(); CSystemState::spawnDetached("systemctl suspend"); }
+        else if (id == "pwr_logout") { closePopups(); m_powerMenu.openConfirm(EPowerAction::Logout); }
+        else if (id == "pwr_reboot") { closePopups(); m_powerMenu.openConfirm(EPowerAction::Reboot); }
+        else if (id == "pwr_shutdown") { closePopups(); m_powerMenu.openConfirm(EPowerAction::Shutdown); }
         else if (id == "bri_slider") m_dragSlider = 1;
         else if (id == "vol_slider") m_dragSlider = 2;
         g_pHyprRenderer->damageMonitor(mon);
@@ -1406,7 +2138,26 @@ void CShellOverlay::onMouseButton(Event::SCallbackInfo& info, IPointer::SButtonE
             CSystemState::spawnDetached("hyprctl dispatch 'hl.dsp.focus({ workspace = \"" + ws + "\" })'");
         }
         else if (id == "spotlight") { closePopups(); CSystemState::spawnDetached("vicinae toggle || rofi -show drun || wofi --show drun || fuzzel"); }
-        else if (id == "kb") { closePopups(); CSystemState::spawnDetached("hyprctl switchxkblayout all next"); }
+        else if (id == "stop_rec") { closePopups(); CSystemState::spawnDetached(CSystemState::homeDir() + "/.local/bin/goldengate-capture --stop-record"); g_sysState.triggerPoll(); }
+        else if (id == "kb") { closePopups(); CSystemState::hyprDispatch("switchxkblayout", "all next"); }
+        else if (id.rfind("appmenu:", 0) == 0) {
+            bool same = (m_activeAppMenu == id);
+            closePopups();
+            if (!same) {
+                m_activeAppMenu = id;
+                m_menuPopupX = mx / scale - 10.f;
+                for (const auto& bh : m_barHits) {
+                    if (bh.id == id) { m_menuPopupX = bh.x / scale; break; }
+                }
+                m_menuPopupY = 34.f;
+                try {
+                    size_t idx = std::stoul(id.substr(8));
+                    if (m_cachedAppMenu.isLive && idx < m_cachedAppMenu.menus.size()) {
+                        m_appMenu.requestAboutToShow(m_cachedAppMenu.menus[idx].id);
+                    }
+                } catch (...) {}
+            }
+        }
         else if (id.rfind("menu:", 0) == 0) {
             std::string key = id.substr(5);
             bool same = (m_activeAppMenu == key);

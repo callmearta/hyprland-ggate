@@ -47,7 +47,7 @@ if [ "${#missing[@]}" -gt 0 ]; then
     die "Missing required tools: ${missing[*]}. Install them first and re-run."
 fi
 
-for pkg in hyprland libdrm libinput libudev pixman-1 wayland-server xkbcommon pangocairo cairo librsvg-2.0 gdk-pixbuf-2.0 glesv2 egl libsystemd; do
+for pkg in hyprland libdrm libinput libudev pixman-1 wayland-server xkbcommon pangocairo cairo librsvg-2.0 libpng libjpeg pam glesv2 egl libsystemd; do
     if ! pkg-config --exists "$pkg" 2>/dev/null; then
         missing+=("$pkg")
     fi
@@ -81,16 +81,52 @@ for f in "$HYPR_DIR/hyprland.conf" "$HYPR_DIR/hyprland.lua"; do
 done
 
 # 5. Install binaries, assets, configs, and uninstaller
-install -m 755 "$BUILD_DIR/libgoldengate.so" "$LIB_DIR/libgoldengate.so"
+install -m 755 "$BUILD_DIR/libgoldengate.so" "$LIB_DIR/libgoldengate.so.tmp" && mv -f "$LIB_DIR/libgoldengate.so.tmp" "$LIB_DIR/libgoldengate.so"
+if [ -f "$BUILD_DIR/libgoldengate-xrecord.so" ]; then
+    install -m 755 "$BUILD_DIR/libgoldengate-xrecord.so" "$LIB_DIR/libgoldengate-xrecord.so.tmp" && mv -f "$LIB_DIR/libgoldengate-xrecord.so.tmp" "$LIB_DIR/libgoldengate-xrecord.so"
+fi
 install -m 755 "$SRC_DIR/bin/ggate" "$BIN_DIR/ggate"
 ln -sf "$BIN_DIR/ggate" "$BIN_DIR/goldengate"
 install -m 755 "$SRC_DIR/bin/goldengate-set-bg" "$BIN_DIR/goldengate-set-bg"
+install -m 755 "$SRC_DIR/bin/goldengate-capture" "$BIN_DIR/goldengate-capture"
+if [ -x "/opt/recordly/Recordly.AppImage" ] || [ -x "/usr/bin/recordly" ]; then
+    install -m 755 "$SRC_DIR/bin/goldengate-recordly" "$BIN_DIR/recordly"
+    mkdir -p "$HOME/.local/share/applications"
+    cat > "$HOME/.local/share/applications/dev.recordly.app.desktop" << EOF
+[Desktop Entry]
+Name=Recordly
+Comment=Screen recorder and editor with auto-zoom and cursor effects
+Exec=$BIN_DIR/recordly %U
+Icon=dev.recordly.app
+Terminal=false
+Type=Application
+Categories=AudioVideo;Video;
+StartupWMClass=Recordly
+EOF
+    if [ -f "$HOME/.local/share/applications/recordly.desktop" ] && grep -q "appimages/recordly" "$HOME/.local/share/applications/recordly.desktop"; then
+        sed -i "s|^Exec=.*|Exec=$BIN_DIR/recordly %U|" "$HOME/.local/share/applications/recordly.desktop"
+    fi
+fi
 install -m 755 "$SRC_DIR/uninstall.sh" "$SHARE_DIR/uninstall.sh"
 
 cp -f "$SRC_DIR/assets/wallpapers/"* "$SHARE_DIR/wallpapers/"
 cp -f "$SRC_DIR/assets/icons/"* "$SHARE_DIR/icons/"
 cp -f "$SRC_DIR/config/hyprland-ggate.conf" "$HYPR_DIR/hyprland-ggate.conf"
 cp -f "$SRC_DIR/config/hyprland-ggate.lua" "$HYPR_DIR/config/hyprland-ggate.lua"
+
+mkdir -p "$HOME/.config/environment.d"
+cat > "$HOME/.config/environment.d/zz-goldengate-perf.conf" << 'EOF'
+GTK_USE_PORTAL=0
+NO_AT_BRIDGE=1
+GTK_A11Y=none
+GTK_MODULES=
+UBUNTU_MENUPROXY=0
+QT_WAYLAND_DISABLE_WINDOWDECORATION=1
+__GL_SHADER_DISK_CACHE=1
+__GL_SHADER_DISK_CACHE_SKIP_CLEANUP=1
+__GL_SHADER_DISK_CACHE_SIZE=2147483648
+__GL_THREADED_OPTIMIZATIONS=1
+EOF
 
 ok "Installed files to ~/.local/{lib,share,bin} and ~/.config/hypr/"
 

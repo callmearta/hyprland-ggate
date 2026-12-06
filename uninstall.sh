@@ -59,8 +59,35 @@ else
     ok "Removed hyprland-ggate lines from Hyprland config"
 fi
 
-# 4. Remove installed files
-rm -f "$BIN_DIR/ggate" "$BIN_DIR/goldengate" "$BIN_DIR/goldengate-set-bg"
+# 4. Restore window chrome if backed up & remove installed files
+if [ -d "$STATE_DIR/chrome-backup" ]; then
+    if command -v gsettings >/dev/null 2>&1 && [ -f "$STATE_DIR/chrome-backup/button-layout" ]; then
+        orig=$(cat "$STATE_DIR/chrome-backup/button-layout" 2>/dev/null || true)
+        [ -n "$orig" ] && gsettings set org.gnome.desktop.wm.preferences button-layout "$orig" >/dev/null 2>&1 || true
+    fi
+    for tag in gtk-3.0:gtk3-layout gtk-4.0:gtk4-layout; do
+        ini="$HOME/.config/${tag%%:*}/settings.ini"
+        tag="${tag##*:}"
+        if [ -f "$ini" ] && [ -f "$STATE_DIR/chrome-backup/$tag" ]; then
+            orig_ini=$(cat "$STATE_DIR/chrome-backup/$tag" 2>/dev/null || true)
+            if [ "$orig_ini" = "NONE" ]; then
+                sed -i '/^gtk-decoration-layout=/d' "$ini"
+            elif [ -n "$orig_ini" ]; then
+                if grep -q '^gtk-decoration-layout=' "$ini"; then
+                    sed -i "s|^gtk-decoration-layout=.*|gtk-decoration-layout=${orig_ini}|" "$ini"
+                fi
+            fi
+        fi
+    done
+    rm -rf "$STATE_DIR/chrome-backup"
+fi
+rm -f "$BIN_DIR/ggate" "$BIN_DIR/goldengate" "$BIN_DIR/goldengate-set-bg" "$BIN_DIR/goldengate-capture"
+if [ -f "$BIN_DIR/recordly" ] && grep -q "libgoldengate-xrecord.so" "$BIN_DIR/recordly" 2>/dev/null; then
+    rm -f "$BIN_DIR/recordly"
+fi
+if [ -f "$HOME/.local/share/applications/dev.recordly.app.desktop" ] && grep -q "$BIN_DIR/recordly" "$HOME/.local/share/applications/dev.recordly.app.desktop" 2>/dev/null; then
+    rm -f "$HOME/.local/share/applications/dev.recordly.app.desktop"
+fi
 rm -f "$HYPR_DIR/hyprland-ggate.conf" "$HYPR_DIR/config/hyprland-ggate.lua"
 rm -rf "$LIB_DIR" "$SHARE_DIR"
 rm -f "$HOME/.config/goldengate/autostart"

@@ -55,6 +55,7 @@ struct SShellConfig {
     float winRounding = 16.0f;
     float winGaps = 6.0f;
     bool winShadows = true;
+    bool winTrafficPill = true;
     bool vrrEnabled = false;
     float mouseSens = 0.0f;
     bool mouseFlatAccel = true;
@@ -137,6 +138,7 @@ struct SShellConfig {
                 else if (k == "winRounding") winRounding = std::clamp(std::stof(v), 0.0f, 28.0f);
                 else if (k == "winGaps") winGaps = std::clamp(std::stof(v), 0.0f, 20.0f);
                 else if (k == "winShadows") winShadows = (v == "1" || v == "true");
+                else if (k == "winTrafficPill") winTrafficPill = (v == "1" || v == "true");
                 else if (k == "vrrEnabled") vrrEnabled = (v == "1" || v == "true");
                 else if (k == "mouseSens") mouseSens = std::clamp(std::stof(v), -1.0f, 1.0f);
                 else if (k == "mouseFlatAccel") mouseFlatAccel = (v == "1" || v == "true");
@@ -188,6 +190,7 @@ struct SShellConfig {
           << "winRounding=" << winRounding << "\n"
           << "winGaps=" << winGaps << "\n"
           << "winShadows=" << (winShadows ? 1 : 0) << "\n"
+          << "winTrafficPill=" << (winTrafficPill ? 1 : 0) << "\n"
           << "vrrEnabled=" << (vrrEnabled ? 1 : 0) << "\n"
           << "mouseSens=" << mouseSens << "\n"
           << "mouseFlatAccel=" << (mouseFlatAccel ? 1 : 0) << "\n"
