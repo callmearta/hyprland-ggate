@@ -4,9 +4,11 @@
 #include <hyprland/src/desktop/state/FocusState.hpp>
 #include <hyprland/src/devices/IKeyboard.hpp>
 #include <hyprland/src/event/EventBus.hpp>
+#include <hyprland/src/keybinds/Manager.hpp>
 #include <hyprland/src/managers/input/InputManager.hpp>
 #include <hyprland/src/plugins/PluginAPI.hpp>
 #include <hyprland/src/render/Renderer.hpp>
+#include <hyprland/src/managers/eventLoop/EventLoopManager.hpp>
 extern "C" {
 #include <lua.h>
 }
@@ -21,12 +23,16 @@ extern "C" {
 #include "CursorShm.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstring>
 #include <fcntl.h>
+#include <fstream>
 #include <sys/mman.h>
+#include <thread>
 #include <time.h>
 #include <unistd.h>
+#include <unordered_set>
 
 static HANDLE PHANDLE = nullptr;
 static CHyprSignalListener g_renderPreListener;
@@ -40,6 +46,11 @@ static CHyprSignalListener g_windowOpenListener;
 
 static GGCursorShm* g_cursorShm = nullptr;
 static int g_cursorShmFd = -1;
+static std::unordered_set<uint32_t> g_swallowedKeys;
+static std::chrono::steady_clock::time_point g_pluginStartTime{};
+static std::string g_lastKbLayoutName;
+static int g_lastCaps = -1;
+static int g_lastNum = -1;
 
 static double cursorShmScale() {
     if (auto m = Desktop::focusState()->monitor()) {
@@ -57,7 +68,7 @@ static uint64_t cursorShmNowMs() {
 static void cursorShmInit() {
     char path[128];
     gg_cursor_shm_path(path, sizeof(path));
-    int fd = open(path, O_CREAT | O_RDWR, 0600);
+    int fd = open(path, O_CREAT | O_RDWR | O_CLOEXEC, 0600);
     if (fd < 0) return;
     if (ftruncate(fd, sizeof(GGCursorShm)) != 0) {
         close(fd);
@@ -188,6 +199,148 @@ static int luaColorPicker(lua_State*) {
     return 0;
 }
 
+static void resetInputState() {
+    std::ofstream f("/tmp/ggate-kb-state.txt", std::ios::trunc);
+    if (Keybinds::mgr()) {
+        const auto& st = Keybinds::mgr()->inputState();
+        f << "BEFORE inputState.pressed (" << st.pressed().size() << "):\n";
+        for (const auto& p : st.pressed()) {
+            f << "  code=" << p.key.code << " sym=" << p.key.sym
+              << " fwd=" << p.forwarded << " mods=" << static_cast<uint32_t>(p.modifiersAtPress) << "\n";
+        }
+        f << "BEFORE inputState.heldKeys (" << st.heldKeys().size() << "):\n";
+        for (const auto& h : st.heldKeys()) {
+            f << "  code=" << h.code << " sym=" << h.sym << "\n";
+        }
+    }
+    if (g_pInputManager) {
+        f << "BEFORE keyboards (" << g_pInputManager->m_keyboards.size() << "):\n";
+        for (const auto& k : g_pInputManager->m_keyboards) {
+            if (!k) continue;
+            f << "  kb=" << k->m_deviceName << " active=" << k->m_active
+              << " mods(dep=" << k->m_modifiersState.depressed
+              << ",lat=" << k->m_modifiersState.latched
+              << ",lck=" << k->m_modifiersState.locked
+              << ",grp=" << k->m_modifiersState.group << ")"
+              << " getMods=" << static_cast<uint32_t>(k->getModifiers()) << " pressed=";
+            for (uint32_t kc = 1; kc < 256; ++kc) {
+                if (k->getPressed(kc)) f << kc << ",";
+            }
+            f << "\n";
+        }
+    }
+
+    g_swallowedKeys.clear();
+    if (Keybinds::mgr()) Keybinds::mgr()->inputState().clear();
+    if (g_pInputManager) {
+        for (const auto& k : g_pInputManager->m_keyboards) {
+            if (!k) continue;
+            std::vector<uint32_t> down;
+            for (uint32_t kc = 1; kc < 256; ++kc) {
+                if (k->getPressed(kc)) down.push_back(kc);
+            }
+            for (uint32_t kc : down) {
+                IKeyboard::SKeyEvent ev{0, kc, true, WL_KEYBOARD_KEY_STATE_RELEASED};
+                g_pInputManager->onKeyboardKey(ev, k);
+            }
+            if (k->m_modifiersState.depressed != 0 || k->m_modifiersState.latched != 0) {
+                k->updateModifiers(0, 0, k->m_modifiersState.locked, k->m_activeLayout);
+                k->updateModifiersState();
+            }
+        }
+    }
+    if (Keybinds::mgr()) Keybinds::mgr()->inputState().clear();
+
+    if (Keybinds::mgr()) {
+        f << "AFTER inputState.pressed=" << Keybinds::mgr()->inputState().pressed().size() << "\n";
+    }
+    if (g_pInputManager) {
+        for (const auto& k : g_pInputManager->m_keyboards) {
+            if (!k) continue;
+            std::vector<uint32_t> still;
+            for (uint32_t kc = 1; kc < 256; ++kc) {
+                if (k->getPressed(kc)) still.push_back(kc);
+            }
+            if (!still.empty() || k->m_modifiersState.depressed != 0 || k->m_modifiersState.latched != 0) {
+                f << "AFTER STILL: kb=" << k->m_deviceName << " dep=" << k->m_modifiersState.depressed
+                  << " lat=" << k->m_modifiersState.latched << " pressed_cnt=" << still.size() << "\n";
+            }
+        }
+    }
+}
+
+static int luaResetInput(lua_State*) {
+    resetInputState();
+    return 0;
+}
+
+static void handleVolumeAction(const std::string& arg) {
+    if (arg == "up" || arg == "+5%") {
+        CSystemState::spawnDetached("wpctl set-volume -l 1.0 @DEFAULT_AUDIO_SINK@ 5%+");
+    } else if (arg == "down" || arg == "-5%") {
+        CSystemState::spawnDetached("wpctl set-volume @DEFAULT_AUDIO_SINK@ 5%-");
+    } else if (arg == "mute") {
+        CSystemState::spawnDetached("wpctl set-mute @DEFAULT_AUDIO_SINK@ toggle");
+    } else if (arg == "mic-mute" || arg == "mic") {
+        CSystemState::spawnDetached("wpctl set-mute @DEFAULT_AUDIO_SOURCE@ toggle");
+    } else if (!arg.empty()) {
+        CSystemState::spawnDetached("wpctl set-volume -l 1.0 @DEFAULT_AUDIO_SINK@ " + arg);
+    }
+}
+
+static void handleBrightnessAction(const std::string& arg) {
+    if (arg == "up" || arg == "+5%") {
+        CSystemState::spawnDetached("brightnessctl set +5%");
+    } else if (arg == "down" || arg == "-5%") {
+        CSystemState::spawnDetached("brightnessctl set 5%-");
+    } else if (!arg.empty()) {
+        CSystemState::spawnDetached("brightnessctl set " + arg);
+    }
+    std::thread([]() {
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        g_sysState.checkBrightnessNow(true);
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        g_sysState.checkBrightnessNow(true);
+    }).detach();
+}
+
+static void handleOsdAction(const std::string& arg) {
+    auto snap = g_sysState.snapshot();
+    if (arg == "volume") {
+        g_shellOverlay.m_osd.showVolume(snap.volumePct, snap.muted);
+    } else if (arg == "brightness") {
+        g_sysState.checkBrightnessNow(false);
+        g_shellOverlay.m_osd.showBrightness(g_sysState.snapshot().brightnessPct);
+    } else if (arg == "mic") {
+        g_shellOverlay.m_osd.showMic(snap.micMuted);
+    } else if (arg == "layout") {
+        g_shellOverlay.m_osd.showLayout(snap.kbLayout, g_lastKbLayoutName);
+    } else if (arg.rfind("text ", 0) == 0) {
+        g_shellOverlay.m_osd.showCustom(28, arg.substr(5), true);
+    } else if (!arg.empty()) {
+        g_shellOverlay.m_osd.showCustom(28, arg, true);
+    }
+    if (auto m = Desktop::focusState()->monitor()) g_pHyprRenderer->damageMonitor(m);
+}
+
+static int luaVolume(lua_State* L) {
+    std::string arg = (L && lua_gettop(L) >= 1 && lua_isstring(L, 1)) ? lua_tostring(L, 1) : "";
+    handleVolumeAction(arg);
+    return 0;
+}
+
+static int luaBrightness(lua_State* L) {
+    std::string arg = (L && lua_gettop(L) >= 1 && lua_isstring(L, 1)) ? lua_tostring(L, 1) : "";
+    handleBrightnessAction(arg);
+    return 0;
+}
+
+static int luaOsd(lua_State* L) {
+    std::string arg = (L && lua_gettop(L) >= 1 && lua_isstring(L, 1)) ? lua_tostring(L, 1) : "";
+    handleOsdAction(arg);
+    return 0;
+}
+
 APICALL EXPORT std::string PLUGIN_API_VERSION() {
     return HYPRLAND_API_VERSION;
 }
@@ -201,6 +354,7 @@ APICALL EXPORT PLUGIN_DESCRIPTION_INFO PLUGIN_INIT(HANDLE handle) {
         throw std::runtime_error("[goldengate] Version mismatch");
     }
 
+    g_pluginStartTime = std::chrono::steady_clock::now();
     g_sysState.start();
     g_shellOverlay.init();
     cursorShmInit();
@@ -247,30 +401,83 @@ APICALL EXPORT PLUGIN_DESCRIPTION_INFO PLUGIN_INIT(HANDLE handle) {
     });
     g_kbLayoutListener = Event::bus()->m_events.input.keyboard.layout.listen([](SP<IKeyboard>, const std::string& name) {
         g_sysState.setKbLayout(name);
+        auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - g_pluginStartTime).count();
+        if (ms > 1500 && name != g_lastKbLayoutName) {
+            g_shellOverlay.m_osd.showLayout(g_sysState.snapshot().kbLayout, name);
+            if (auto m = Desktop::focusState()->monitor()) g_pHyprRenderer->damageMonitor(m);
+        }
+        g_lastKbLayoutName = name;
     });
     g_keyListener = Event::bus()->m_events.input.keyboard.key.listen([](IKeyboard::SKeyEvent ev, Event::SCallbackInfo& info) {
+        if (ev.state == WL_KEYBOARD_KEY_STATE_RELEASED) {
+            if (g_swallowedKeys.erase(ev.keycode) > 0) {
+                info.cancelled = true;
+            }
+            return;
+        }
+        if (ev.state != WL_KEYBOARD_KEY_STATE_PRESSED) return;
+
+        if (ev.keycode == KEY_BRIGHTNESSUP || ev.keycode == KEY_BRIGHTNESSDOWN) {
+            std::thread([]() {
+                std::this_thread::sleep_for(std::chrono::milliseconds(50));
+                g_sysState.checkBrightnessNow(true);
+                std::this_thread::sleep_for(std::chrono::milliseconds(100));
+                g_sysState.checkBrightnessNow(true);
+            }).detach();
+        } else if ((ev.keycode == KEY_CAPSLOCK || ev.keycode == KEY_NUMLOCK) && g_pEventLoopManager) {
+            uint32_t kc = ev.keycode;
+            g_pEventLoopManager->doLater([kc]() {
+                SP<IKeyboard> kb;
+                if (g_pInputManager && !g_pInputManager->m_keyboards.empty()) {
+                    for (const auto& k : g_pInputManager->m_keyboards) {
+                        if (k && k->m_active && !k->isVirtual()) { kb = k; break; }
+                    }
+                    if (!kb) kb = g_pInputManager->m_keyboards.front();
+                }
+                if (!kb || !kb->m_xkbState) return;
+                if (kc == KEY_CAPSLOCK) {
+                    int on = xkb_state_mod_name_is_active(kb->m_xkbState, XKB_MOD_NAME_CAPS, XKB_STATE_MODS_LOCKED) > 0 ? 1 : 0;
+                    if (g_lastCaps != on) {
+                        g_lastCaps = on;
+                        g_shellOverlay.m_osd.showLockKey(true, on != 0);
+                        if (auto m = Desktop::focusState()->monitor()) g_pHyprRenderer->damageMonitor(m);
+                    }
+                } else {
+                    int on = xkb_state_mod_name_is_active(kb->m_xkbState, XKB_MOD_NAME_NUM, XKB_STATE_MODS_LOCKED) > 0 ? 1 : 0;
+                    if (g_lastNum != on) {
+                        g_lastNum = on;
+                        g_shellOverlay.m_osd.showLockKey(false, on != 0);
+                        if (auto m = Desktop::focusState()->monitor()) g_pHyprRenderer->damageMonitor(m);
+                    }
+                }
+            });
+        }
+
         const bool locked = g_shellOverlay.m_lockScreen.isLocked();
         const bool pwrOpen = g_shellOverlay.m_powerMenu.isOpen();
         const bool capOpen = g_shellOverlay.m_capture.isOpen();
-        if (!locked && !pwrOpen && !capOpen) return;
+        const bool setSearch = g_shellOverlay.m_settings.isSearchFocused();
+        if (!locked && !pwrOpen && !capOpen && !setSearch) return;
+
+        if (isPureModifierKey(ev.keycode)) return;
 
         SP<IKeyboard> kb;
         if (g_pInputManager && !g_pInputManager->m_keyboards.empty()) {
             for (const auto& k : g_pInputManager->m_keyboards) {
-                if (k && k->m_active) { kb = k; break; }
+                if (k && k->m_active && !k->isVirtual()) { kb = k; break; }
+            }
+            if (!kb) {
+                for (const auto& k : g_pInputManager->m_keyboards) {
+                    if (k && k->m_active) { kb = k; break; }
+                }
             }
             if (!kb) kb = g_pInputManager->m_keyboards.front();
         }
-        if (isPureModifierKey(ev.keycode)) {
-            if (kb) kb->updateXkbStateWithKey(ev.keycode + 8, ev.state == WL_KEYBOARD_KEY_STATE_PRESSED);
-            return;
-        }
-        info.cancelled = true;
-        if (ev.state != WL_KEYBOARD_KEY_STATE_PRESSED) return;
 
         uint32_t sym = XKB_KEY_NoSymbol;
         std::string utf8;
-        bool ctrl = false, super = false, caps = false;
+        bool ctrl = false, super = false, caps = false, alt = false;
         if (kb && kb->m_xkbState) {
             sym = xkb_state_key_get_one_sym(kb->m_xkbState, ev.keycode + 8);
             char buf[32] = {};
@@ -279,7 +486,13 @@ APICALL EXPORT PLUGIN_DESCRIPTION_INFO PLUGIN_INIT(HANDLE handle) {
             ctrl = xkb_state_mod_name_is_active(kb->m_xkbState, XKB_MOD_NAME_CTRL, XKB_STATE_MODS_EFFECTIVE) > 0;
             super = xkb_state_mod_name_is_active(kb->m_xkbState, XKB_MOD_NAME_LOGO, XKB_STATE_MODS_EFFECTIVE) > 0;
             caps = xkb_state_mod_name_is_active(kb->m_xkbState, XKB_MOD_NAME_CAPS, XKB_STATE_MODS_EFFECTIVE) > 0;
+            alt = xkb_state_mod_name_is_active(kb->m_xkbState, XKB_MOD_NAME_ALT, XKB_STATE_MODS_EFFECTIVE) > 0;
         }
+
+        if (!locked && !pwrOpen && !capOpen && setSearch && (super || alt)) return;
+
+        g_swallowedKeys.insert(ev.keycode);
+        info.cancelled = true;
 
         if (locked) {
             g_shellOverlay.m_lockScreen.onKeyUtf8(sym, utf8, ctrl, super, caps);
@@ -287,6 +500,8 @@ APICALL EXPORT PLUGIN_DESCRIPTION_INFO PLUGIN_INIT(HANDLE handle) {
             g_shellOverlay.m_powerMenu.onKey(sym);
         } else if (capOpen) {
             g_shellOverlay.m_capture.onKey(sym);
+        } else if (setSearch) {
+            g_shellOverlay.m_settings.onKeyUtf8(sym, utf8);
         }
         if (auto m = Desktop::focusState()->monitor()) g_pHyprRenderer->damageMonitor(m);
     });
@@ -353,6 +568,22 @@ APICALL EXPORT PLUGIN_DESCRIPTION_INFO PLUGIN_INIT(HANDLE handle) {
         CSystemState::spawnDetached(CSystemState::homeDir() + "/.local/bin/goldengate-capture --recordly");
         return {};
     });
+    HyprlandAPI::addDispatcherV2(PHANDLE, "goldengate:reset_input", [](std::string) -> SDispatchResult {
+        resetInputState();
+        return {};
+    });
+    HyprlandAPI::addDispatcherV2(PHANDLE, "goldengate:volume", [](std::string arg) -> SDispatchResult {
+        handleVolumeAction(arg);
+        return {};
+    });
+    HyprlandAPI::addDispatcherV2(PHANDLE, "goldengate:brightness", [](std::string arg) -> SDispatchResult {
+        handleBrightnessAction(arg);
+        return {};
+    });
+    HyprlandAPI::addDispatcherV2(PHANDLE, "goldengate:osd", [](std::string arg) -> SDispatchResult {
+        handleOsdAction(arg);
+        return {};
+    });
 
     HyprlandAPI::addLuaFunction(PHANDLE, "goldengate", "settings", luaSettings);
     HyprlandAPI::addLuaFunction(PHANDLE, "goldengate", "controlcenter", luaControlCenter);
@@ -366,6 +597,10 @@ APICALL EXPORT PLUGIN_DESCRIPTION_INFO PLUGIN_INIT(HANDLE handle) {
     HyprlandAPI::addLuaFunction(PHANDLE, "goldengate", "record", luaRecord);
     HyprlandAPI::addLuaFunction(PHANDLE, "goldengate", "colorpicker", luaColorPicker);
     HyprlandAPI::addLuaFunction(PHANDLE, "goldengate", "recordly", luaRecordly);
+    HyprlandAPI::addLuaFunction(PHANDLE, "goldengate", "reset_input", luaResetInput);
+    HyprlandAPI::addLuaFunction(PHANDLE, "goldengate", "volume", luaVolume);
+    HyprlandAPI::addLuaFunction(PHANDLE, "goldengate", "brightness", luaBrightness);
+    HyprlandAPI::addLuaFunction(PHANDLE, "goldengate", "osd", luaOsd);
 
     return {"goldengate", "macOS Golden Gate 27 native Liquid Glass shell", "arta", "4.0.0"};
 }
@@ -378,6 +613,7 @@ APICALL EXPORT void PLUGIN_EXIT() {
     g_mouseAxisListener.reset();
     g_kbLayoutListener.reset();
     g_keyListener.reset();
+    g_swallowedKeys.clear();
     g_windowOpenListener.reset();
     CGoldenGateDeco::detachAll(PHANDLE);
 
@@ -393,6 +629,10 @@ APICALL EXPORT void PLUGIN_EXIT() {
     HyprlandAPI::removeLuaFunction(PHANDLE, "goldengate", "record");
     HyprlandAPI::removeLuaFunction(PHANDLE, "goldengate", "colorpicker");
     HyprlandAPI::removeLuaFunction(PHANDLE, "goldengate", "recordly");
+    HyprlandAPI::removeLuaFunction(PHANDLE, "goldengate", "reset_input");
+    HyprlandAPI::removeLuaFunction(PHANDLE, "goldengate", "volume");
+    HyprlandAPI::removeLuaFunction(PHANDLE, "goldengate", "brightness");
+    HyprlandAPI::removeLuaFunction(PHANDLE, "goldengate", "osd");
     HyprlandAPI::removeDispatcher(PHANDLE, "goldengate:controlcenter");
     HyprlandAPI::removeDispatcher(PHANDLE, "goldengate:applemenu");
     HyprlandAPI::removeDispatcher(PHANDLE, "goldengate:settings");
@@ -405,6 +645,10 @@ APICALL EXPORT void PLUGIN_EXIT() {
     HyprlandAPI::removeDispatcher(PHANDLE, "goldengate:record");
     HyprlandAPI::removeDispatcher(PHANDLE, "goldengate:colorpicker");
     HyprlandAPI::removeDispatcher(PHANDLE, "goldengate:recordly");
+    HyprlandAPI::removeDispatcher(PHANDLE, "goldengate:reset_input");
+    HyprlandAPI::removeDispatcher(PHANDLE, "goldengate:volume");
+    HyprlandAPI::removeDispatcher(PHANDLE, "goldengate:brightness");
+    HyprlandAPI::removeDispatcher(PHANDLE, "goldengate:osd");
 
     cursorShmDestroy();
     g_shellOverlay.destroy();

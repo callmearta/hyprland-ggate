@@ -19,6 +19,7 @@
 #include "LockScreen.hpp"
 #include "PowerMenu.hpp"
 #include "CaptureOverlay.hpp"
+#include "OsdOverlay.hpp"
 
 struct SDockApp {
     std::string name;
@@ -70,6 +71,7 @@ class CShellOverlay {
     void closePopups();
     bool isAnimating() const;
     bool isModalOpen() const { return m_lockScreen.isLocked() || m_powerMenu.isOpen() || m_capture.isOpen(); }
+    bool isDraggingSlider() const { return m_dragSlider != 0; }
     float lastDt() const { return m_lastDt; }
 
     SShellConfig m_cfg;
@@ -81,8 +83,10 @@ class CShellOverlay {
     CLockScreen m_lockScreen;
     CPowerMenu m_powerMenu;
     CCaptureOverlay m_capture;
+    COsdOverlay m_osd;
     bool m_controlCenterOpen = false;
-    std::string m_ccExpanded; // "", "net", "bt", "power", "display", "sound"
+    bool m_ccEditMode = false;
+    std::string m_ccExpanded; // "", "net", "bt", "sound"
     std::string m_ccLastExpanded;
     float m_ccExpAnimT = 0.0f;
     bool m_appleMenuOpen = false;
@@ -169,6 +173,7 @@ class CShellOverlay {
 
     void saveDockOrder() const;
     void activateDockItem(size_t idx, int button, PHLMONITOR mon);
+    void updateCursor(PHLMONITOR mon, float mx, float my);
     float barFsBgFor(PHLMONITOR pMonitor) const;
 
     std::unordered_map<int64_t, float> m_barFsBg;

@@ -12,7 +12,7 @@ class CNotifPanel {
     bool isVisible() const { return m_animT > 0.005f; }
     bool isAnimating() const { return m_animating; }
 
-    void open() { m_open = true; }
+    void open() { m_open = true; m_calMonthOffset = 0; m_calSlideT = 1.0f; m_calSlideDir = 0; }
     void close() { m_open = false; }
     void toggle() { m_open ? close() : open(); }
 
@@ -20,7 +20,10 @@ class CNotifPanel {
     void drawToasts(const SShellConfig& cfg, CNotifDaemon& daemon, int fbW, int fbH, float scale);
     void drawPanel(const SShellConfig& cfg, const SSystemSnapshot& snap, CNotifDaemon& daemon, int fbW, int fbH, float scale);
 
+    bool onMouseMove(float mx, float my);
     bool onMouseButton(SShellConfig& cfg, CNotifDaemon& daemon, float mx, float my, bool pressed);
+    bool onMouseAxis(float mx, float my, float delta);
+    bool isHoveringInteractive(float mx, float my) const;
 
   private:
     struct SHit {
@@ -48,6 +51,12 @@ class CNotifPanel {
     bool m_hadNotifs = false;
     float m_lastDt = 0.006f;
     float m_lastScale = 1.0f;
+    float m_scrollY = 0.0f;
+    float m_scrollTargetY = 0.0f;
+    float m_maxScroll = 0.0f;
+    float m_dndKnobT = 0.0f;
+    uint32_t m_hoveredId = 0;
+    float m_mouseX = -1000.f, m_mouseY = -1000.f;
     float m_panelX = 0.f, m_panelY = 0.f, m_panelW = 0.f, m_panelH = 0.f;
     std::vector<SHit> m_toastHits;
     std::vector<SHit> m_panelHits;

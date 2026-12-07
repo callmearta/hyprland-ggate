@@ -278,8 +278,8 @@ void CLockScreen::draw(const SShellConfig& cfg, const SSystemSnapshot& snap, int
         std::string dots;
         int show = std::min(dotCount, 22);
         for (int i = 0; i < show; ++i) dots += "• ";
-        SGLTex dTex = g_texCache.getText(dots, "SF Pro Text Bold 11", 1.f, 1.f, 1.f, 0.96f, false);
-        if (dTex.id) g_glassEngine.drawTextureQuad(dTex.id, fieldX + 18.f * scale, fieldY + (fieldH - dTex.h) * 0.5f, std::min(fieldW - 58.f * scale, (float)dTex.w), (float)dTex.h, fbW, fbH, ease);
+        SGLTex dTex = g_texCache.getText(dots, "SF Pro Text Bold 11", 1.f, 1.f, 1.f, 0.96f, false, static_cast<int>(fieldW - 58.f * scale), 1);
+        if (dTex.id) g_glassEngine.drawTextureQuad(dTex.id, fieldX + 18.f * scale, fieldY + (fieldH - dTex.h) * 0.5f, (float)dTex.w, (float)dTex.h, fbW, fbH, ease);
     }
 
     // Submit Circle Button

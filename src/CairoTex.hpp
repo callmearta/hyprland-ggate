@@ -20,7 +20,7 @@ class CCairoTexCache {
     ~CCairoTexCache() { clear(); }
     void clear();
 
-    SGLTex getText(const std::string& text, const std::string& fontDesc, float r, float g, float b, float a, bool shadow = true);
+    SGLTex getText(const std::string& text, const std::string& fontDesc, float r, float g, float b, float a, bool shadow = true, int maxW = 0, int maxLines = 1);
     SGLTex getPng(const std::string& path, int targetSize = 0);
     SGLTex getImageBox(const std::string& path, int w, int h, float radius = 10.0f);
     SGLTex getImageBoxCover(const std::string& path, int w, int h);
@@ -37,6 +37,12 @@ class CCairoTexCache {
     SGLTex getTrafficLightBlurred(int kind, bool focused, bool hovered, int size, int blurStep);
     SGLTex getSolidPill(int w, int h, float radius, float r, float g, float b, float a, float borderA = 0.0f);
     SGLTex getSoftShadowPill(int w, int h, float radius, float sigma, int pad);
+    SGLTex getCCGlyph(int kind, int size, float r, float g, float b, float a);
+    SGLTex getWeatherIcon(int wmoCode, bool isDay, int size);
+    SGLTex getClockTickRing(int w, int h, float radius, int activeSec, bool dark);
+    SGLTex getGradientCard(int w, int h, float radius, float r0, float g0, float b0, float r1, float g1, float b1, float a, float borderA = 0.14f);
+    SGLTex getSquircleIcon(int glyphKind, int size, float r1, float g1, float b1, float r2, float g2, float b2);
+    static bool extractImageDominantColor(const std::string& path, float& outR, float& outG, float& outB);
 
     void preloadIconsAsync(const std::vector<std::pair<std::string, int>>& items);
     void flushPreloaded();

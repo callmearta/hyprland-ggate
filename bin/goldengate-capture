@@ -14,6 +14,7 @@ COLOR_RGB=""
 COLOR_HSL=""
 QUIET_MODE=false
 GEOMETRY=""
+READY_IMG=""
 SOURCE_IMG=""
 CROP_RECT=""
 OUT_FILE=""
@@ -40,6 +41,7 @@ while [[ "$#" -gt 0 ]]; do
         --hsl) COLOR_HSL="${2:-}"; shift 2 ;;
         --quiet) QUIET_MODE=true; shift ;;
         --geometry) GEOMETRY="${2:-}"; shift 2 ;;
+        --ready-img) READY_IMG="${2:-}"; shift 2 ;;
         --source) SOURCE_IMG="${2:-}"; shift 2 ;;
         --crop) CROP_RECT="${2:-}"; shift 2 ;;
         --out) OUT_FILE="${2:-}"; shift 2 ;;
@@ -90,7 +92,7 @@ if [ "$RECORDLY_MODE" = true ] || { [ "$RECORD_MODE" = true ] && [ "$VIDEO_BACKE
 fi
 
 if [ -n "$COPY_COLOR" ]; then
-    printf '%s' "$COPY_COLOR" | wl-copy
+    printf '%s' "$COPY_COLOR" | wl-copy >/dev/null 2>&1
     if [ "$QUIET_MODE" = false ]; then
         notify "Color Picker" "Color Copied: $COPY_COLOR" "$COLOR_HEX  ·  $COLOR_RGB  ·  $COLOR_HSL"
     fi
@@ -143,6 +145,9 @@ fi
 
 crop_or_grim() {
     local dst="$1"
+    if [ -n "$READY_IMG" ] && [ -s "$READY_IMG" ]; then
+        cp -f "$READY_IMG" "$dst" && rm -f "$READY_IMG" && return 0
+    fi
     if [ -n "$SOURCE_IMG" ] && [ -s "$SOURCE_IMG" ] && [ -n "$CROP_RECT" ] && command -v magick >/dev/null 2>&1; then
         local x y w h
         IFS=',' read -r x y w h <<< "$CROP_RECT"
@@ -222,7 +227,7 @@ if [ "$OCR_MODE" = true ]; then
     OCR_TEXT=$(tesseract "$TMP_IMG" stdout -l "$LANGS" 2>/dev/null || true)
     rm -f "$TMP_IMG"
     if [ -n "$(printf '%s' "$OCR_TEXT" | tr -d '[:space:]')" ]; then
-        printf '%s' "$OCR_TEXT" | wl-copy
+        printf '%s' "$OCR_TEXT" | wl-copy >/dev/null 2>&1
         notify "Screenshot" "Text Copied (OCR)" "${OCR_TEXT:0:180}"
     else
         notify "Screenshot" "No Text Found" "OCR could not detect text in selection"
@@ -304,6 +309,6 @@ fi
 rm -f "$TMP_PNG"
 
 if [ -s "$OUT_PNG" ]; then
-    wl-copy --type image/png < "$OUT_PNG"
+    wl-copy --type image/png < "$OUT_PNG" >/dev/null 2>&1
     notify "Screenshot" "Screenshot Saved & Copied" "$(basename "$OUT_PNG")" "$OUT_PNG"
 fi

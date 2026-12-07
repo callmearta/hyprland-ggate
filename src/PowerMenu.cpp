@@ -99,12 +99,13 @@ void CPowerMenu::draw(const SShellConfig& cfg, int fbW, int fbH, float scale) {
         gp.rim = cfg.glassRim; gp.saturation = cfg.glassSaturation; gp.glassPad = 12.f * scale;
         gp.shadowAmt = cfg.glassShadow; gp.opacity = ease;
         g_glassEngine.drawGlassCard(gp, fbW, fbH);
+        const float ink = g_glassEngine.adaptiveInk("power_confirm", px, py, pw, ph, fbW, fbH, gp.tintColor, gp.tintAmount);
 
         std::string title = std::string("Are you sure you want to ") + actionName(m_confirmAction) + "?";
-        SGLTex tTex = g_texCache.getText(title, "SF Pro Display Bold 13", 1, 1, 1, 0.96f, false);
+        SGLTex tTex = g_texCache.getText(title, "SF Pro Display Bold 13", 1, 1, 1, 0.96f, false, static_cast<int>(pw - 32.f * scale), 2);
         SGLTex sTex = g_texCache.getText("Press Return to confirm or Esc to cancel.", "SF Pro Text 9", 1, 1, 1, 0.68f, false);
-        if (tTex.id) g_glassEngine.drawTextureQuad(tTex.id, px + (pw - std::min(pw - 32.f * scale, (float)tTex.w)) * 0.5f, py + 28.f * scale, std::min(pw - 32.f * scale, (float)tTex.w), (float)tTex.h, fbW, fbH, ease);
-        if (sTex.id) g_glassEngine.drawTextureQuad(sTex.id, px + (pw - sTex.w) * 0.5f, py + 58.f * scale, (float)sTex.w, (float)sTex.h, fbW, fbH, ease);
+        if (tTex.id) g_glassEngine.drawTextureQuad(tTex.id, px + (pw - (float)tTex.w) * 0.5f, py + 28.f * scale, (float)tTex.w, (float)tTex.h, fbW, fbH, ease, ink);
+        if (sTex.id) g_glassEngine.drawTextureQuad(sTex.id, px + (pw - sTex.w) * 0.5f, py + 58.f * scale, (float)sTex.w, (float)sTex.h, fbW, fbH, ease, ink);
 
         const float bw = 132.f * scale, bh = 34.f * scale, by = py + ph - bh - 22.f * scale;
         const float cx1 = px + pw * 0.5f - bw - 8.f * scale;
@@ -112,8 +113,8 @@ void CPowerMenu::draw(const SShellConfig& cfg, int fbW, int fbH, float scale) {
 
         SGLTex cancelBg = g_texCache.getSolidPill(static_cast<int>(bw), static_cast<int>(bh), 10.f * scale, 1, 1, 1, 0.16f);
         SGLTex cancelTxt = g_texCache.getText("Cancel", "SF Pro Text Medium 10", 1, 1, 1, 0.94f, false);
-        if (cancelBg.id) g_glassEngine.drawTextureQuad(cancelBg.id, cx1, by, bw, bh, fbW, fbH, ease);
-        if (cancelTxt.id) g_glassEngine.drawTextureQuad(cancelTxt.id, cx1 + (bw - cancelTxt.w) * 0.5f, by + (bh - cancelTxt.h) * 0.5f, (float)cancelTxt.w, (float)cancelTxt.h, fbW, fbH, ease);
+        if (cancelBg.id) g_glassEngine.drawTextureQuad(cancelBg.id, cx1, by, bw, bh, fbW, fbH, ease, ink);
+        if (cancelTxt.id) g_glassEngine.drawTextureQuad(cancelTxt.id, cx1 + (bw - cancelTxt.w) * 0.5f, by + (bh - cancelTxt.h) * 0.5f, (float)cancelTxt.w, (float)cancelTxt.h, fbW, fbH, ease, ink);
         m_hits.push_back({cx1, by, bw, bh, 1, 0});
 
         SGLTex okBg = g_texCache.getSolidPill(static_cast<int>(bw), static_cast<int>(bh), 10.f * scale, 0.92f, 0.24f, 0.24f, 0.92f);
@@ -139,6 +140,7 @@ void CPowerMenu::draw(const SShellConfig& cfg, int fbW, int fbH, float scale) {
     gp.rim = cfg.glassRim; gp.saturation = cfg.glassSaturation; gp.glassPad = 12.f * scale;
     gp.shadowAmt = cfg.glassShadow; gp.opacity = ease;
     g_glassEngine.drawGlassCard(gp, fbW, fbH);
+    const float ink = g_glassEngine.adaptiveInk("power_menu", px, py, pw, ph, fbW, fbH, gp.tintColor, gp.tintAmount);
 
     const float padX = 20.f * scale, gap = 10.f * scale;
     const float tileW = (pw - padX * 2.f - gap * 4.f) / 5.f;
@@ -150,15 +152,16 @@ void CPowerMenu::draw(const SShellConfig& cfg, int fbW, int fbH, float scale) {
         float tx = px + padX + i * (tileW + gap);
         bool active = (m_hoveredIdx == i || m_selectedIdx == i);
         SGLTex card = g_texCache.getSolidPill(static_cast<int>(tileW), static_cast<int>(tileH), 16.f * scale,
-            active ? 0.04f : 1.f, active ? 0.52f : 1.f, 1.f, active ? 0.34f : 0.09f, active ? 0.45f : 0.10f);
-        if (card.id) g_glassEngine.drawTextureQuad(card.id, tx, ty, tileW, tileH, fbW, fbH, ease);
+            active ? 0.04f : 1.f, active ? 0.52f : 1.f, 1.f, active ? 0.85f : 0.09f, active ? 0.45f : 0.10f);
+        const float tileInk = active ? 0.0f : ink;
+        if (card.id) g_glassEngine.drawTextureQuad(card.id, tx, ty, tileW, tileH, fbW, fbH, ease, tileInk);
 
         const int icoS = static_cast<int>(28.f * scale);
         SGLTex ico = g_texCache.getPowerIcon(i, icoS);
-        if (ico.id) g_glassEngine.drawTextureQuad(ico.id, tx + (tileW - icoS) * 0.5f, ty + 22.f * scale, (float)icoS, (float)icoS, fbW, fbH, ease);
+        if (ico.id) g_glassEngine.drawTextureQuad(ico.id, tx + (tileW - icoS) * 0.5f, ty + 22.f * scale, (float)icoS, (float)icoS, fbW, fbH, ease, tileInk);
 
         SGLTex lbl = g_texCache.getText(labels[i], "SF Pro Text Medium 10", 1, 1, 1, 0.94f, false);
-        if (lbl.id) g_glassEngine.drawTextureQuad(lbl.id, tx + (tileW - lbl.w) * 0.5f, ty + tileH - lbl.h - 16.f * scale, (float)lbl.w, (float)lbl.h, fbW, fbH, ease);
+        if (lbl.id) g_glassEngine.drawTextureQuad(lbl.id, tx + (tileW - lbl.w) * 0.5f, ty + tileH - lbl.h - 16.f * scale, (float)lbl.w, (float)lbl.h, fbW, fbH, ease, tileInk);
 
         m_hits.push_back({tx, ty, tileW, tileH, 0, i});
     }

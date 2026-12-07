@@ -9,6 +9,8 @@
 #include "ShellConfig.hpp"
 #include "SystemState.hpp"
 
+class CLiquidGlassEngine;
+
 enum class ECaptureStartMode {
     Default = 0,
     PhotoEdit,
@@ -23,10 +25,14 @@ class CCaptureOverlay {
 
     bool isOpen() const { return m_open; }
     bool isVisible() const { return m_open || m_animT > 0.005f; }
-    bool isAnimating() const { return m_animating; }
+    bool isAnimating() const { return m_animating || m_pendingFreeze || m_pendingColorPixels || m_pendingCrop.active; }
     bool needsFreezeCapture() const { return m_pendingFreeze; }
+    bool needsColorPixels() const { return m_pendingColorPixels; }
+    bool hasPendingCrop() const { return m_pendingCrop.active; }
 
-    void onFreezeCaptured(GLuint frozenTex, int fbW, int fbH, std::vector<uint8_t>&& rgba);
+    void onFreezeCaptured(GLuint frozenTex, int fbW, int fbH);
+    void onColorPixelsCaptured(std::vector<uint8_t>&& rgba);
+    void processPendingCrop(CLiquidGlassEngine& engine);
     void tick(float dt);
     void draw(const SShellConfig& cfg, const SSystemSnapshot& snap, int fbW, int fbH, float scale);
 
@@ -61,7 +67,16 @@ class CCaptureOverlay {
     bool m_open = false;
     bool m_animating = false;
     bool m_pendingFreeze = false;
+    bool m_pendingColorPixels = false;
     float m_animT = 0.0f;
+
+    struct SPendingCrop {
+        bool active = false;
+        int x = 0, y = 0, w = 0, h = 0;
+        int kind = 0; // 0=photo, 1=edit, 2=qr, 3=ocr
+        std::string qrOutPath;
+    };
+    SPendingCrop m_pendingCrop;
 
     int m_fbW = 0, m_fbH = 0;
     float m_scale = 1.0f;

@@ -62,6 +62,66 @@ struct SShellConfig {
     bool naturalScroll = false;
     int kbRepeatRate = 25;
 
+    // Control Center & Runtime Toggles
+    std::string ccControls = "wifi,nowplaying,record,focus,gaming,keepawake,nightshift,bluetooth,sound,display";
+    bool nightShift = false;
+    int nightShiftTemp = 4200;
+    bool keepAwake = false;
+    bool gameMode = false;
+    bool gameModeAuto = true;
+    bool airplaneMode = false;
+
+    // Appearance & Dock
+    int accentPreset = 0; // 0=Blue, 1=Purple, 2=Pink, 3=Red, 4=Orange, 5=Yellow, 6=Green, 7=Graphite
+    bool showDock = true;
+    bool showTopBar = true;
+    bool dockShowLabels = true;
+    bool dockShowTrash = true;
+    bool dockBounce = true;
+
+    // Menu Bar
+    bool clock24h = true;
+    bool barShowDate = true;
+    bool barShowSeconds = false;
+    bool weekStartsMonday = false;
+    bool barShowBattery = true;
+    bool barShowAppMenu = true;
+
+    // Widgets & Weather
+    float widgetScale = 1.0f;
+    bool weatherFahrenheit = false;
+    std::string weatherCustomCity;
+
+    // Notifications & Sound
+    bool notifBanners = true;
+    bool notifScreenshot = true;
+    bool uiSounds = false;
+
+    // Lock Screen
+    bool lockShowMedia = true;
+    bool lockAlbumBg = true;
+    int lockClockStyle = 0; // 0=Glass, 1=Classic, 2=Serif, 3=Thin
+
+    // Input
+    int kbRepeatDelay = 300;
+    bool tpTapToClick = true;
+    bool tpNaturalScroll = true;
+    bool tpDisableWhileTyping = true;
+    float tpScrollFactor = 1.0f;
+
+    std::array<float, 3> accentRgb() const {
+        switch (accentPreset) {
+            case 1: return {0.69f, 0.32f, 0.87f}; // Purple
+            case 2: return {1.00f, 0.22f, 0.37f}; // Pink
+            case 3: return {1.00f, 0.27f, 0.23f}; // Red
+            case 4: return {1.00f, 0.62f, 0.04f}; // Orange
+            case 5: return {1.00f, 0.84f, 0.04f}; // Yellow
+            case 6: return {0.19f, 0.82f, 0.35f}; // Green
+            case 7: return {0.56f, 0.56f, 0.58f}; // Graphite
+            default: return {0.04f, 0.52f, 1.00f}; // Blue
+        }
+    }
+
     void resetDefaults() {
         *this = SShellConfig{};
     }
@@ -144,6 +204,39 @@ struct SShellConfig {
                 else if (k == "mouseFlatAccel") mouseFlatAccel = (v == "1" || v == "true");
                 else if (k == "naturalScroll") naturalScroll = (v == "1" || v == "true");
                 else if (k == "kbRepeatRate") kbRepeatRate = std::clamp(std::stoi(v), 15, 80);
+                else if (k == "ccControls" && !v.empty()) ccControls = v;
+                else if (k == "nightShift") nightShift = (v == "1" || v == "true");
+                else if (k == "nightShiftTemp") nightShiftTemp = std::clamp(std::stoi(v), 2500, 6500);
+                else if (k == "keepAwake") keepAwake = (v == "1" || v == "true");
+                else if (k == "gameMode") gameMode = (v == "1" || v == "true");
+                else if (k == "gameModeAuto") gameModeAuto = (v == "1" || v == "true");
+                else if (k == "airplaneMode") airplaneMode = (v == "1" || v == "true");
+                else if (k == "accentPreset") accentPreset = std::clamp(std::stoi(v), 0, 7);
+                else if (k == "showDock") showDock = (v == "1" || v == "true");
+                else if (k == "showTopBar") showTopBar = (v == "1" || v == "true");
+                else if (k == "dockShowLabels") dockShowLabels = (v == "1" || v == "true");
+                else if (k == "dockShowTrash") dockShowTrash = (v == "1" || v == "true");
+                else if (k == "dockBounce") dockBounce = (v == "1" || v == "true");
+                else if (k == "clock24h") clock24h = (v == "1" || v == "true");
+                else if (k == "barShowDate") barShowDate = (v == "1" || v == "true");
+                else if (k == "barShowSeconds") barShowSeconds = (v == "1" || v == "true");
+                else if (k == "weekStartsMonday") weekStartsMonday = (v == "1" || v == "true");
+                else if (k == "barShowBattery") barShowBattery = (v == "1" || v == "true");
+                else if (k == "barShowAppMenu") barShowAppMenu = (v == "1" || v == "true");
+                else if (k == "widgetScale") widgetScale = std::clamp(std::stof(v), 0.60f, 1.50f);
+                else if (k == "weatherFahrenheit") weatherFahrenheit = (v == "1" || v == "true");
+                else if (k == "weatherCustomCity") weatherCustomCity = v;
+                else if (k == "notifBanners") notifBanners = (v == "1" || v == "true");
+                else if (k == "notifScreenshot") notifScreenshot = (v == "1" || v == "true");
+                else if (k == "uiSounds") uiSounds = (v == "1" || v == "true");
+                else if (k == "lockShowMedia") lockShowMedia = (v == "1" || v == "true");
+                else if (k == "lockAlbumBg") lockAlbumBg = (v == "1" || v == "true");
+                else if (k == "lockClockStyle") lockClockStyle = std::clamp(std::stoi(v), 0, 3);
+                else if (k == "kbRepeatDelay") kbRepeatDelay = std::clamp(std::stoi(v), 150, 800);
+                else if (k == "tpTapToClick") tpTapToClick = (v == "1" || v == "true");
+                else if (k == "tpNaturalScroll") tpNaturalScroll = (v == "1" || v == "true");
+                else if (k == "tpDisableWhileTyping") tpDisableWhileTyping = (v == "1" || v == "true");
+                else if (k == "tpScrollFactor") tpScrollFactor = std::clamp(std::stof(v), 0.2f, 3.0f);
             } catch (...) {}
         }
     }
@@ -195,6 +288,39 @@ struct SShellConfig {
           << "mouseSens=" << mouseSens << "\n"
           << "mouseFlatAccel=" << (mouseFlatAccel ? 1 : 0) << "\n"
           << "naturalScroll=" << (naturalScroll ? 1 : 0) << "\n"
-          << "kbRepeatRate=" << kbRepeatRate << "\n";
+          << "kbRepeatRate=" << kbRepeatRate << "\n"
+          << "ccControls=" << ccControls << "\n"
+          << "nightShift=" << (nightShift ? 1 : 0) << "\n"
+          << "nightShiftTemp=" << nightShiftTemp << "\n"
+          << "keepAwake=" << (keepAwake ? 1 : 0) << "\n"
+          << "gameMode=" << (gameMode ? 1 : 0) << "\n"
+          << "gameModeAuto=" << (gameModeAuto ? 1 : 0) << "\n"
+          << "airplaneMode=" << (airplaneMode ? 1 : 0) << "\n"
+          << "accentPreset=" << accentPreset << "\n"
+          << "showDock=" << (showDock ? 1 : 0) << "\n"
+          << "showTopBar=" << (showTopBar ? 1 : 0) << "\n"
+          << "dockShowLabels=" << (dockShowLabels ? 1 : 0) << "\n"
+          << "dockShowTrash=" << (dockShowTrash ? 1 : 0) << "\n"
+          << "dockBounce=" << (dockBounce ? 1 : 0) << "\n"
+          << "clock24h=" << (clock24h ? 1 : 0) << "\n"
+          << "barShowDate=" << (barShowDate ? 1 : 0) << "\n"
+          << "barShowSeconds=" << (barShowSeconds ? 1 : 0) << "\n"
+          << "weekStartsMonday=" << (weekStartsMonday ? 1 : 0) << "\n"
+          << "barShowBattery=" << (barShowBattery ? 1 : 0) << "\n"
+          << "barShowAppMenu=" << (barShowAppMenu ? 1 : 0) << "\n"
+          << "widgetScale=" << widgetScale << "\n"
+          << "weatherFahrenheit=" << (weatherFahrenheit ? 1 : 0) << "\n"
+          << "weatherCustomCity=" << weatherCustomCity << "\n"
+          << "notifBanners=" << (notifBanners ? 1 : 0) << "\n"
+          << "notifScreenshot=" << (notifScreenshot ? 1 : 0) << "\n"
+          << "uiSounds=" << (uiSounds ? 1 : 0) << "\n"
+          << "lockShowMedia=" << (lockShowMedia ? 1 : 0) << "\n"
+          << "lockAlbumBg=" << (lockAlbumBg ? 1 : 0) << "\n"
+          << "lockClockStyle=" << lockClockStyle << "\n"
+          << "kbRepeatDelay=" << kbRepeatDelay << "\n"
+          << "tpTapToClick=" << (tpTapToClick ? 1 : 0) << "\n"
+          << "tpNaturalScroll=" << (tpNaturalScroll ? 1 : 0) << "\n"
+          << "tpDisableWhileTyping=" << (tpDisableWhileTyping ? 1 : 0) << "\n"
+          << "tpScrollFactor=" << tpScrollFactor << "\n";
     }
 };

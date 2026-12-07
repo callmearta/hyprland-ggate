@@ -81,7 +81,7 @@ void CShellOverlay::init() {
     unsetenv("GTK_MODULES");
 
     m_cfg.load();
-    m_notifs.setOptions(m_cfg.notifDnd, m_cfg.notifSound);
+    m_notifs.setOptions(m_cfg.notifDnd, m_cfg.notifSound, m_cfg.notifBanners);
     m_notifs.start();
     m_appMenu.start();
     const std::string h = CSystemState::homeDir();
@@ -126,9 +126,21 @@ void CShellOverlay::init() {
         if (!item.iconPath.empty()) preItems.emplace_back(item.iconPath, 88);
     }
     g_texCache.preloadIconsAsync(preItems);
+
+    g_sysState.setOsdCallback([this](CSystemState::EOsdEvent ev, int val, bool flag) {
+        if (ev == CSystemState::EOsdEvent::Volume) {
+            if (!isDraggingSlider()) m_osd.showVolume(val, flag);
+        } else if (ev == CSystemState::EOsdEvent::Mic) {
+            m_osd.showMic(flag);
+        } else if (ev == CSystemState::EOsdEvent::Brightness) {
+            if (!isDraggingSlider()) m_osd.showBrightness(val);
+        }
+        if (auto m = Desktop::focusState()->monitor()) g_pHyprRenderer->damageMonitor(m);
+    });
 }
 
 void CShellOverlay::destroy() {
+    g_sysState.setOsdCallback(nullptr);
     m_appMenu.stop();
     m_notifs.stop();
     if (m_hideTimer) {
@@ -145,6 +157,7 @@ void CShellOverlay::destroy() {
 
 void CShellOverlay::closePopups() {
     m_controlCenterOpen = false;
+    m_ccEditMode = false;
     m_ccExpanded.clear();
     m_appleMenuOpen = false;
     m_notifPanel.close();
@@ -158,6 +171,7 @@ void CShellOverlay::toggleControlCenter() {
     bool next = !m_controlCenterOpen;
     closePopups();
     m_controlCenterOpen = next;
+    if (next) g_sysState.triggerPoll();
     m_lastAnimTime = std::chrono::steady_clock::now();
 }
 
@@ -191,6 +205,7 @@ void CShellOverlay::toggleWidgets() {
 void CShellOverlay::lockScreen() {
     closePopups();
     m_powerMenu.close();
+    m_settings.close();
     m_capture.close();
     m_settings.close();
     m_lockScreen.lock();
@@ -215,6 +230,7 @@ void CShellOverlay::openCapture(ECaptureStartMode mode) {
     }
     closePopups();
     m_powerMenu.close();
+    m_settings.close();
     auto mon = Desktop::focusState()->monitor();
     int fbW = mon ? static_cast<int>(mon->m_pixelSize.x) : 1920;
     int fbH = mon ? static_cast<int>(mon->m_pixelSize.y) : 1080;
@@ -270,7 +286,9 @@ std::vector<SDockApp> CShellOverlay::buildDockList() const {
 
     list.push_back({"", "", "", "", true, false, false});
     list.push_back({"Downloads", resolveIcon("default-folder-download.svg", "/usr/share/icons/MacTahoe/status/16/default-folder-download.svg"), "", "nautilus ~/Downloads", false, false, true});
-    list.push_back({"Trash", "", "", "nautilus trash:///", false, true, false});
+    if (m_cfg.dockShowTrash) {
+        list.push_back({"Trash", "", "", "nautilus trash:///", false, true, false});
+    }
     return list;
 }
 
@@ -687,9 +705,10 @@ void CShellOverlay::tickAnimations(PHLMONITOR pMonitor) {
         m_appMenu.setFocusedWindow(0, 0, "");
         if (m_activeAppMenu.rfind("appmenu:", 0) == 0) closePopups();
     }
-    if (m_dockVis <= 0.5f && m_pointerCursor) {
-        g_pHyprRenderer->setCursorFromName("left_ptr", true);
-        m_pointerCursor = false;
+    if (m_pointerCursor && !m_dockDragging) {
+        const float lmx = static_cast<float>((m_mousePos.x - pMonitor->m_position.x) * pMonitor->m_scale);
+        const float lmy = static_cast<float>((m_mousePos.y - pMonitor->m_position.y) * pMonitor->m_scale);
+        updateCursor(pMonitor, lmx, lmy);
     }
     const float ly = static_cast<float>(m_mousePos.y - pMonitor->m_position.y);
     const float monH = static_cast<float>(pMonitor->m_size.y);
@@ -704,10 +723,10 @@ void CShellOverlay::tickAnimations(PHLMONITOR pMonitor) {
     const auto barElapsed = std::chrono::duration_cast<std::chrono::milliseconds>(now - m_lastBarHoverTime).count();
     const auto dockElapsed = std::chrono::duration_cast<std::chrono::milliseconds>(now - m_lastDockHoverTime).count();
     const int delayMs = m_cfg.autohideDelayMs;
-    const bool keepDockForSettings = m_settings.isOpen() && m_settings.activeTab() == 6;
+    const bool keepDockForSettings = m_settings.isOpen() && m_settings.activeTab() == TAB_DOCK;
 
-    bool barTarget = !m_cfg.barAutohide || !hasWindows || popupOpen || barZone || barElapsed < delayMs;
-    bool dockTarget = !m_cfg.dockAutohide || keepDockForSettings || !hasWindows || m_activeAppMenu == "dock" || dockZone || dockElapsed < delayMs;
+    bool barTarget = m_cfg.showTopBar && (!m_cfg.barAutohide || !hasWindows || popupOpen || barZone || barElapsed < delayMs);
+    bool dockTarget = m_cfg.showDock && (!m_cfg.dockAutohide || keepDockForSettings || !hasWindows || m_activeAppMenu == "dock" || dockZone || dockElapsed < delayMs);
 
     if (hasWindows && m_hideTimer) {
         int waitMs = 999999;
@@ -727,8 +746,14 @@ void CShellOverlay::tickAnimations(PHLMONITOR pMonitor) {
     m_powerMenu.tick(dt);
     m_lockScreen.tick(dt);
     m_capture.tick(dt);
-    m_notifs.setOptions(m_cfg.notifDnd, m_cfg.notifSound);
+    m_osd.tick(dt);
+    m_notifs.setOptions(m_cfg.notifDnd, m_cfg.notifSound, m_cfg.notifBanners);
     m_toastsAnim = m_notifs.tickToasts(dt);
+
+    if (m_hideTimer && m_osd.isVisible()) {
+        int holdMs = m_osd.remainingHoldMs();
+        if (holdMs > 0) m_hideTimer->updateTimeout(std::chrono::milliseconds(holdMs + 6));
+    }
 
     const bool wsHasFullscreen = workspaceHasFullscreen(pMonitor);
     float& fsBg = m_barFsBg[static_cast<int64_t>(pMonitor->m_id)];
@@ -752,9 +777,9 @@ void CShellOverlay::tickAnimations(PHLMONITOR pMonitor) {
     float prevExp = m_ccExpAnimT;
     if (!m_ccExpanded.empty() && m_controlCenterOpen) {
         m_ccLastExpanded = m_ccExpanded;
-        m_ccExpAnimT = std::min(1.0f, m_ccExpAnimT + dt / 0.18f);
+        m_ccExpAnimT = std::min(1.0f, m_ccExpAnimT + dt / 0.24f);
     } else {
-        m_ccExpAnimT = std::max(0.0f, m_ccExpAnimT - dt / 0.14f);
+        m_ccExpAnimT = std::max(0.0f, m_ccExpAnimT - dt / 0.20f);
         if (m_ccExpAnimT <= 0.005f) m_ccLastExpanded.clear();
     }
     m_menuVis = damp(m_menuVis, (m_appleMenuOpen || !m_activeAppMenu.empty()) ? 1.0f : 0.0f, 18.0f, dt);
@@ -850,7 +875,8 @@ void CShellOverlay::warmUpTextures(float scale) {
 bool CShellOverlay::isAnimating() const {
     return m_wasAnimating || m_dockVisualAnim || m_settings.isAnimating() ||
            m_notifPanel.isAnimating() || m_toastsAnim || g_glassEngine.isAdaptiveAnimating() ||
-           m_powerMenu.isAnimating() || m_lockScreen.isAnimating() || m_capture.isAnimating();
+           m_powerMenu.isAnimating() || m_lockScreen.isAnimating() || m_capture.isAnimating() ||
+           m_osd.isAnimating();
 }
 
 void CShellOverlay::render(Render::CRenderContext& ctx, PHLMONITOR pMonitor) {
@@ -865,10 +891,16 @@ void CShellOverlay::render(Render::CRenderContext& ctx, PHLMONITOR pMonitor) {
     g_texCache.flushPreloaded();
 
     if (m_capture.needsFreezeCapture()) {
+        bool ok = g_glassEngine.captureFrozenFrame(curFB->getFBID(), fbW, fbH, nullptr);
+        m_capture.onFreezeCaptured(ok ? g_glassEngine.frozenTex() : 0, fbW, fbH);
+    }
+    if (m_capture.needsColorPixels()) {
         std::vector<uint8_t> rgba;
-        if (g_glassEngine.captureFrozenFrame(curFB->getFBID(), fbW, fbH, &rgba)) {
-            m_capture.onFreezeCaptured(g_glassEngine.frozenTex(), fbW, fbH, std::move(rgba));
-        }
+        g_glassEngine.readFrozenRegion(0, 0, fbW, fbH, rgba);
+        m_capture.onColorPixelsCaptured(std::move(rgba));
+    }
+    if (m_capture.hasPendingCrop()) {
+        m_capture.processPendingCrop(g_glassEngine);
     }
 
     m_dockVisualAnim = false;
@@ -879,7 +911,7 @@ void CShellOverlay::render(Render::CRenderContext& ctx, PHLMONITOR pMonitor) {
     const bool needsGlass = (m_dockVis > 0.005f || m_ccAnimT > 0.005f || m_menuVis > 0.005f ||
                              (m_barVis > 0.005f && barHasFsBg) ||
                              m_settings.isVisible() || m_notifPanel.isVisible() || m_toastsAnim || showW ||
-                             m_powerMenu.isVisible() || m_capture.isVisible());
+                             m_powerMenu.isVisible() || m_capture.isVisible() || m_osd.isVisible());
     if (m_barVis <= 0.005f && !needsGlass && !m_lockScreen.isVisible()) return;
     if (needsGlass) {
         if (!g_glassEngine.captureBackdrop(curFB->getFBID(), fbW, fbH)) return;
@@ -891,6 +923,7 @@ void CShellOverlay::render(Render::CRenderContext& ctx, PHLMONITOR pMonitor) {
     auto snap = g_sysState.snapshot();
     if (m_lockScreen.isVisible()) {
         m_lockScreen.draw(m_cfg, snap, fbW, fbH, scale);
+        if (m_osd.isVisible()) m_osd.draw(m_cfg, fbW, fbH, scale, 0.0f);
         g_glassEngine.endFrame();
         return;
     }
@@ -901,9 +934,16 @@ void CShellOverlay::render(Render::CRenderContext& ctx, PHLMONITOR pMonitor) {
     if (m_menuVis > 0.005f) drawDropdownMenu(pMonitor, fbW, fbH, scale);
     if (m_toastsAnim) m_notifPanel.drawToasts(m_cfg, m_notifs, fbW, fbH, scale);
     if (m_notifPanel.isVisible()) m_notifPanel.drawPanel(m_cfg, snap, m_notifs, fbW, fbH, scale);
-    if (m_settings.isVisible()) m_settings.draw(m_cfg, snap, fbW, fbH, scale);
+    if (m_settings.isVisible()) m_settings.draw(m_cfg, snap, m_notifs, m_widgets, fbW, fbH, scale);
     if (m_capture.isVisible()) m_capture.draw(m_cfg, snap, fbW, fbH, scale);
     if (m_powerMenu.isVisible()) m_powerMenu.draw(m_cfg, fbW, fbH, scale);
+    if (m_osd.isVisible()) m_osd.draw(m_cfg, fbW, fbH, scale, m_dockVis);
+
+    if (m_cfg.nightShift && !cmdInPath("hyprsunset")) {
+        float warmth = std::clamp((6500.0f - static_cast<float>(m_cfg.nightShiftTemp)) / 4000.0f, 0.0f, 1.0f);
+        float a = 0.04f + warmth * 0.14f;
+        g_glassEngine.drawSolidRect(0.f, 0.f, static_cast<float>(fbW), static_cast<float>(fbH), 1.0f, 0.56f, 0.14f, a, fbW, fbH);
+    }
 
     g_glassEngine.endFrame();
 }
@@ -953,14 +993,24 @@ void CShellOverlay::drawTopBar(PHLMONITOR pMonitor, int fbW, int fbH, float scal
 
     const float pad = 16.0f * scale;
     float lx = pad;
+    const float localMX = pMonitor ? static_cast<float>((m_mousePos.x - pMonitor->m_position.x) * scale) : -1000.f;
+    const float localMY = pMonitor ? static_cast<float>((m_mousePos.y - pMonitor->m_position.y) * scale) : -1000.f;
+    auto drawBarHover = [&](float hx, float hw, float ink, bool forceActive = false) {
+        bool hov = (localMX >= hx && localMX <= hx + hw && localMY >= barY && localMY <= barY + barH);
+        if (!hov && !forceActive) return;
+        float ph = 22.f * scale;
+        SGLTex hp = g_texCache.getSolidPill(static_cast<int>(hw), static_cast<int>(ph), 6.f * scale, 1.f, 1.f, 1.f, forceActive ? 0.22f : 0.16f);
+        if (hp.id) g_glassEngine.drawTextureQuad(hp.id, hx, barY + (barH - ph) * 0.5f, hw, ph, fbW, fbH, ease, ink);
+    };
 
     const int logoS = static_cast<int>(15 * scale);
     SGLTex appleTex = g_texCache.getSvgTinted(resolveIcon("start-here-symbolic.svg", "/usr/share/icons/MacTahoe/status/16/start-here-symbolic.svg"), logoS, logoS, 1.f, 1.f, 1.f, 0.96f);
     if (appleTex.id) {
         float ink = barInk("bar_apple", lx, static_cast<float>(logoS));
+        drawBarHover(lx - 6.f * scale, logoS + 12.f * scale, ink, m_appleMenuOpen);
         g_glassEngine.drawTextureQuad(appleTex.id, lx, barY + (barH - logoS) * 0.5f, static_cast<float>(logoS), static_cast<float>(logoS), fbW, fbH, ease, ink);
     }
-    m_barHits.push_back({lx - 6, 0, logoS + 14.f, barH, "apple"});
+    m_barHits.push_back({lx - 6.f * scale, 0, logoS + 12.f * scale, barH, "apple"});
     lx += logoS + 16.0f * scale;
 
     auto focusWin = Desktop::focusState()->window();
@@ -976,17 +1026,14 @@ void CShellOverlay::drawTopBar(PHLMONITOR pMonitor, int fbW, int fbH, float scal
         ? m_cachedAppMenu.menus
         : buildAppMenusForClass(focusWin ? focusWin->metadata().appID() : "");
     const float maxMenuX = static_cast<float>(fbW) * 0.5f - 120.0f * scale;
-    const size_t nMenus = std::min<size_t>(m_activeMenus.size(), 10);
+    const size_t nMenus = m_cfg.barShowAppMenu ? std::min<size_t>(m_activeMenus.size(), 10) : 0;
     for (size_t i = 0; i < nMenus; ++i) {
         const auto& tm = m_activeMenus[i];
         SGLTex mt = g_texCache.getText(tm.label, "SF Pro Text Medium 10", 1.f, 1.f, 1.f, 0.92f, true);
         if (!mt.id) continue;
         if (lx + mt.w >= maxMenuX) break;
         const std::string id = "appmenu:" + std::to_string(i);
-        if (m_activeAppMenu == id) {
-            SGLTex hi = g_texCache.getSolidPill(static_cast<int>(mt.w + 12.f * scale), static_cast<int>(20.f * scale), 6.f * scale, 1.f, 1.f, 1.f, 0.22f);
-            if (hi.id) g_glassEngine.drawTextureQuad(hi.id, lx - 6.f * scale, barY + (barH - 20.f * scale) * 0.5f, mt.w + 12.f * scale, 20.f * scale, fbW, fbH, ease, fsInk);
-        }
+        drawBarHover(lx - 6.f * scale, mt.w + 12.f * scale, fsInk, m_activeAppMenu == id);
         g_glassEngine.drawTextureQuad(mt.id, lx, barY + (barH - mt.h) * 0.5f, static_cast<float>(mt.w), static_cast<float>(mt.h), fbW, fbH, ease, fsInk);
         m_barHits.push_back({lx - 6.f * scale, 0, mt.w + 12.f * scale, barH, id});
         lx += mt.w + 12.0f * scale;
@@ -1018,8 +1065,10 @@ void CShellOverlay::drawTopBar(PHLMONITOR pMonitor, int fbW, int fbH, float scal
             float pw = isAct ? 22.f * scale : 18.f * scale;
             float ph = 18.f * scale;
             float py = barY + (barH - ph) * 0.5f;
+            auto acc = m_cfg.accentRgb();
+            bool hovWs = (!isAct && localMX >= lx && localMX <= lx + pw && localMY >= barY && localMY <= barY + barH);
             SGLTex pill = g_texCache.getSolidPill(static_cast<int>(pw), static_cast<int>(ph), 9.f * scale,
-                isAct ? 0.04f : 1.f, isAct ? 0.52f : 1.f, 1.f, isAct ? 0.92f : (hasWin ? 0.24f : 0.10f));
+                isAct ? acc[0] : 1.f, isAct ? acc[1] : 1.f, isAct ? acc[2] : 1.f, isAct ? 0.92f : (hovWs ? 0.34f : (hasWin ? 0.24f : 0.10f)));
             if (pill.id) g_glassEngine.drawTextureQuad(pill.id, lx, py, pw, ph, fbW, fbH, ease, isAct ? 0.0f : fsInk);
             SGLTex wt = g_texCache.getText(std::to_string(ws), isAct ? "SF Pro Text Bold 8" : "SF Pro Text 8", 1, 1, 1, isAct ? 1.f : (hasWin ? 0.92f : 0.55f), false);
             if (wt.id) g_glassEngine.drawTextureQuad(wt.id, lx + (pw - wt.w) * 0.5f, py + (ph - wt.h) * 0.5f, (float)wt.w, (float)wt.h, fbW, fbH, ease, isAct ? 0.0f : fsInk);
@@ -1032,12 +1081,29 @@ void CShellOverlay::drawTopBar(PHLMONITOR pMonitor, int fbW, int fbH, float scal
 
     // Centered Clock, Date & Weather (click -> Notification Center & Calendar)
     {
-        std::string centerStr = snap.clockStr + ((m_cfg.barShowWeather && snap.weatherTemp != "--°") ? ("   " + snap.weatherTemp) : "");
+        std::time_t nowT = std::time(nullptr);
+        std::tm nowTm{};
+        localtime_r(&nowT, &nowTm);
+        std::string fmt;
+        if (m_cfg.barShowDate) fmt += "%a %b %-d  ";
+        if (m_cfg.clock24h) fmt += m_cfg.barShowSeconds ? "%H:%M:%S" : "%H:%M";
+        else fmt += m_cfg.barShowSeconds ? "%-I:%M:%S %p" : "%-I:%M %p";
+        char clkBuf[64];
+        std::strftime(clkBuf, sizeof(clkBuf), fmt.c_str(), &nowTm);
+        std::string wStr;
+        if (m_cfg.barShowWeather && snap.weatherTemp != "--°") {
+            float wt = m_cfg.weatherFahrenheit ? (snap.weatherTempC * 9.0f / 5.0f + 32.0f) : snap.weatherTempC;
+            char wb[16];
+            std::snprintf(wb, sizeof(wb), "   %.0f°", wt);
+            wStr = wb;
+        }
+        std::string centerStr = std::string(clkBuf) + wStr;
         SGLTex cTex = g_texCache.getText(centerStr, "SF Pro Text Medium 10", 1.f, 1.f, 1.f, 0.96f, true);
         if (cTex.id) {
             float cx = (fbW - cTex.w) * 0.5f;
+            drawBarHover(cx - 10.f * scale, cTex.w + 20.f * scale, fsInk, m_notifPanel.isOpen());
             g_glassEngine.drawTextureQuad(cTex.id, cx, barY + (barH - cTex.h) * 0.5f, static_cast<float>(cTex.w), static_cast<float>(cTex.h), fbW, fbH, ease, fsInk);
-            m_barHits.push_back({cx - 10.f, 0, cTex.w + 20.f, barH, "notif"});
+            m_barHits.push_back({cx - 10.f * scale, 0, cTex.w + 20.f * scale, barH, "notif"});
         }
     }
 
@@ -1050,9 +1116,11 @@ void CShellOverlay::drawTopBar(PHLMONITOR pMonitor, int fbW, int fbH, float scal
         if (!bellTex.id) bellTex = g_texCache.getText("●", "SF Pro Text 9", 1.f, 1.f, 1.f, 0.92f, true);
         if (bellTex.id) {
             rx -= bellTex.w;
+            drawBarHover(rx - 5.f * scale, bellTex.w + 10.f * scale, fsInk, m_notifPanel.isOpen());
             g_glassEngine.drawTextureQuad(bellTex.id, rx, barY + (barH - bellTex.h) * 0.5f, static_cast<float>(bellTex.w), static_cast<float>(bellTex.h), fbW, fbH, ease, fsInk);
             if (m_notifs.unreadCount() > 0) {
-                SGLTex dot = g_texCache.getSolidPill(6, 6, 3.f, 0.04f, 0.52f, 1.f, 1.f);
+                auto acc = m_cfg.accentRgb();
+                SGLTex dot = g_texCache.getSolidPill(6, 6, 3.f, acc[0], acc[1], acc[2], 1.f);
                 if (dot.id) g_glassEngine.drawTextureQuad(dot.id, rx + bellTex.w - 4.f, barY + 6.f * scale, 6.f, 6.f, fbW, fbH, ease);
             }
             m_barHits.push_back({rx - 5, 0, bellTex.w + 10.f, barH, "notif"});
@@ -1064,6 +1132,7 @@ void CShellOverlay::drawTopBar(PHLMONITOR pMonitor, int fbW, int fbH, float scal
     SGLTex ccTex = g_texCache.getControlCenterIcon(ccW, ccH);
     if (ccTex.id) {
         rx -= ccW;
+        drawBarHover(rx - 5.f * scale, ccW + 10.f * scale, fsInk, m_controlCenterOpen);
         g_glassEngine.drawTextureQuad(ccTex.id, rx, barY + (barH - ccH) * 0.5f, static_cast<float>(ccW), static_cast<float>(ccH), fbW, fbH, ease, fsInk);
         m_barHits.push_back({rx - 5, 0, ccW + 10.f, barH, "cc"});
         rx -= 12.0f * scale;
@@ -1073,6 +1142,7 @@ void CShellOverlay::drawTopBar(PHLMONITOR pMonitor, int fbW, int fbH, float scal
     SGLTex spTex = g_texCache.getSvgTinted(resolveIcon("system-search.svg", "/usr/share/icons/MacTahoe/status/16/system-search.svg"), spS, spS, 1.f, 1.f, 1.f, 0.94f);
     if (spTex.id) {
         rx -= spS;
+        drawBarHover(rx - 5.f * scale, spS + 10.f * scale, fsInk);
         g_glassEngine.drawTextureQuad(spTex.id, rx, barY + (barH - spS) * 0.5f, static_cast<float>(spS), static_cast<float>(spS), fbW, fbH, ease, fsInk);
         m_barHits.push_back({rx - 5, 0, spS + 10.f, barH, "spotlight"});
         rx -= 12.0f * scale;
@@ -1082,6 +1152,7 @@ void CShellOverlay::drawTopBar(PHLMONITOR pMonitor, int fbW, int fbH, float scal
     SGLTex kbTxt = g_texCache.getText(snap.kbLayout, "SF Pro Text Bold 7", 1.f, 1.f, 1.f, 0.96f, false);
     if (kbPill.id && kbTxt.id) {
         rx -= kbPill.w;
+        drawBarHover(rx - 4.f * scale, kbPill.w + 8.f * scale, fsInk);
         float py = barY + (barH - kbPill.h) * 0.5f;
         g_glassEngine.drawTextureQuad(kbPill.id, rx, py, static_cast<float>(kbPill.w), static_cast<float>(kbPill.h), fbW, fbH, ease, fsInk);
         g_glassEngine.drawTextureQuad(kbTxt.id, rx + (kbPill.w - kbTxt.w) * 0.5f, py + (kbPill.h - kbTxt.h) * 0.5f, static_cast<float>(kbTxt.w), static_cast<float>(kbTxt.h), fbW, fbH, ease, fsInk);
@@ -1093,6 +1164,7 @@ void CShellOverlay::drawTopBar(PHLMONITOR pMonitor, int fbW, int fbH, float scal
     SGLTex wfTex = g_texCache.getSvgTinted(resolveIcon("network-wireless-connected.svg", "/usr/share/icons/MacTahoe/status/16/network-wireless-connected.svg"), wfS, wfS, 1.f, 1.f, 1.f, snap.wifiEnabled ? 0.95f : 0.45f);
     if (wfTex.id) {
         rx -= wfS;
+        drawBarHover(rx - 4.f * scale, wfS + 8.f * scale, fsInk);
         g_glassEngine.drawTextureQuad(wfTex.id, rx, barY + (barH - wfS) * 0.5f, static_cast<float>(wfS), static_cast<float>(wfS), fbW, fbH, ease, fsInk);
         m_barHits.push_back({rx - 4, 0, wfS + 8.f, barH, "cc"});
         rx -= 10.0f * scale;
@@ -1102,9 +1174,20 @@ void CShellOverlay::drawTopBar(PHLMONITOR pMonitor, int fbW, int fbH, float scal
     SGLTex sndTex = g_texCache.getSvgTinted(resolveIcon("audio-volume-high.svg", "/usr/share/icons/MacTahoe/status/16/audio-volume-high.svg"), sndS, sndS, 1.f, 1.f, 1.f, snap.muted ? 0.45f : 0.95f);
     if (sndTex.id) {
         rx -= sndS;
+        drawBarHover(rx - 4.f * scale, sndS + 8.f * scale, fsInk);
         g_glassEngine.drawTextureQuad(sndTex.id, rx, barY + (barH - sndS) * 0.5f, static_cast<float>(sndS), static_cast<float>(sndS), fbW, fbH, ease, fsInk);
         m_barHits.push_back({rx - 4, 0, sndS + 8.f, barH, "cc"});
         rx -= 12.0f * scale;
+    }
+
+    if (m_cfg.barShowBattery && snap.hasBattery) {
+        std::string bStr = (snap.batteryCharging ? "⚡ " : "") + std::to_string(snap.batteryPct) + "%";
+        SGLTex bTxt = g_texCache.getText(bStr, "SF Pro Text Medium 9", 1.f, 1.f, 1.f, 0.94f, true);
+        if (bTxt.id) {
+            rx -= bTxt.w;
+            g_glassEngine.drawTextureQuad(bTxt.id, rx, barY + (barH - bTxt.h) * 0.5f, (float)bTxt.w, (float)bTxt.h, fbW, fbH, ease, fsInk);
+            rx -= 12.0f * scale;
+        }
     }
 
     if (snap.isRecording) {
@@ -1200,6 +1283,7 @@ void CShellOverlay::drawDock(PHLMONITOR pMonitor, int fbW, int fbH, float scale)
     dockX = (fbW - totalW) * 0.5f;
 
     // Luminous Golden Gate 27 Liquid Glass Dock
+    float dockInk = 0.0f;
     if (m_cfg.dockBgMode == 0) {
         SGlassParams gp;
         gp.x = dockX; gp.y = dockY; gp.w = totalW; gp.h = dockH;
@@ -1212,10 +1296,14 @@ void CShellOverlay::drawDock(PHLMONITOR pMonitor, int fbW, int fbH, float scale)
         gp.cursorX = localMX - dockX; gp.cursorY = localMY; gp.hover = m_dockHoverAmt;
         gp.opacity = ease * m_cfg.dockOpacity;
         g_glassEngine.drawGlassCard(gp, fbW, fbH);
+        dockInk = g_glassEngine.adaptiveInk("dock", dockX, dockY, totalW, dockH, fbW, fbH, gp.tintColor, gp.tintAmount);
     } else if (m_cfg.dockBgMode == 1) {
         SGLTex solid = g_texCache.getSolidPill(static_cast<int>(totalW), static_cast<int>(dockH), m_cfg.dockRadius * scale,
             m_cfg.darkMode ? 0.12f : 0.94f, m_cfg.darkMode ? 0.14f : 0.95f, m_cfg.darkMode ? 0.18f : 0.98f, m_cfg.dockOpacity * 0.86f, 0.18f);
         if (solid.id) g_glassEngine.drawTextureQuad(solid.id, dockX, dockY, totalW, dockH, fbW, fbH, ease);
+        dockInk = m_cfg.darkMode ? 0.0f : 1.0f;
+    } else {
+        dockInk = g_glassEngine.adaptiveInk("dock", dockX, dockY, totalW, dockH, fbW, fbH);
     }
 
     const auto& wins = Desktop::windowState()->windows();
@@ -1230,7 +1318,7 @@ void CShellOverlay::drawDock(PHLMONITOR pMonitor, int fbW, int fbH, float scale)
         const auto& item = items[i];
         if (item.isDivider) {
             SGLTex divTex = g_texCache.getSolidPill(1, static_cast<int>(tile * 0.68f), 0.f, 1.f, 1.f, 1.f, 0.30f);
-            if (divTex.id) g_glassEngine.drawTextureQuad(divTex.id, cx + 4.5f * scale, dockY + padTop + tile * 0.16f, 1.f, tile * 0.68f, fbW, fbH, ease);
+            if (divTex.id) g_glassEngine.drawTextureQuad(divTex.id, cx + 4.5f * scale, dockY + padTop + tile * 0.16f, 1.f, tile * 0.68f, fbW, fbH, ease, dockInk);
             cx += 10.0f * scale + gap;
             continue;
         }
@@ -1301,7 +1389,7 @@ void CShellOverlay::drawDock(PHLMONITOR pMonitor, int fbW, int fbH, float scale)
         m_dotWidth[i] = damp(m_dotWidth[i], targetDot, 18.0f, m_lastDt);
         if (m_dotWidth[i] > 1.0f && !(m_dockDragging && static_cast<int>(i) == m_dockPressIdx)) {
             SGLTex dot = g_texCache.getSolidPill(16, 4, 2.f, 1.f, 1.f, 1.f, 0.94f);
-            if (dot.id) g_glassEngine.drawTextureQuad(dot.id, cx + (slotW - m_dotWidth[i]) * 0.5f + m_iconOffX[i], dockY + dockH - 6.0f * scale, m_dotWidth[i], 4.f, fbW, fbH, ease);
+            if (dot.id) g_glassEngine.drawTextureQuad(dot.id, cx + (slotW - m_dotWidth[i]) * 0.5f + m_iconOffX[i], dockY + dockH - 6.0f * scale, m_dotWidth[i], 4.f, fbW, fbH, ease, dockInk);
         }
 
         m_dockHits.push_back({cx, dockY, slotW, dockH, std::to_string(i)});
@@ -1320,7 +1408,7 @@ void CShellOverlay::drawDock(PHLMONITOR pMonitor, int fbW, int fbH, float scale)
     }
 
     // Gliding Liquid Glass Tooltip
-    if (m_tipAlpha > 0.02f && !m_hoveredDockName.empty()) {
+    if (m_cfg.dockShowLabels && m_tipAlpha > 0.02f && !m_hoveredDockName.empty()) {
         SGLTex tip = g_texCache.getText(m_hoveredDockName, "SF Pro Text Medium 10", 1.f, 1.f, 1.f, 0.96f, false);
         if (tip.id) {
             const float tw = tip.w + 20.0f * scale;
@@ -1333,250 +1421,433 @@ void CShellOverlay::drawDock(PHLMONITOR pMonitor, int fbW, int fbH, float scale)
             tp.bezel = 5.f; tp.thickness = 4.f; tp.frost = 10.0f * scale; tp.rim = 0.50f; tp.tintAmount = 0.22f; tp.glassPad = 6.f; tp.shadowAmt = 0.18f;
             tp.opacity = m_tipAlpha * ease;
             g_glassEngine.drawGlassCard(tp, fbW, fbH);
-            g_glassEngine.drawTextureQuad(tip.id, tx + (tw - tip.w) * 0.5f, ty + (th - tip.h) * 0.5f, static_cast<float>(tip.w), static_cast<float>(tip.h), fbW, fbH, m_tipAlpha * ease);
+            const float tipInk = g_glassEngine.adaptiveInk("dock_tip", tx, ty, tw, th, fbW, fbH, tp.tintColor, tp.tintAmount);
+            g_glassEngine.drawTextureQuad(tip.id, tx + (tw - tip.w) * 0.5f, ty + (th - tip.h) * 0.5f, static_cast<float>(tip.w), static_cast<float>(tip.h), fbW, fbH, m_tipAlpha * ease, tipInk);
         }
     }
 }
 
-void CShellOverlay::drawControlCenter(PHLMONITOR, int fbW, int fbH, float scale) {
+void CShellOverlay::drawControlCenter(PHLMONITOR pMonitor, int fbW, int fbH, float scale) {
     m_ccHits.clear();
     auto snap = g_sysState.snapshot();
-    const float pw = 336.0f * scale;
+    const float pw = 316.0f * scale;
     const float bx = fbW - pw - 14.0f * scale;
     const float by = 38.0f * scale;
-    const float gap = 10.0f * scale;
-
-    auto rowEase = [&](int row) -> float {
-        float start = row * 0.085f;
-        float u = std::clamp((m_ccAnimT - start) / 0.66f, 0.0f, 1.0f);
-        return easeOutCubic(u);
+    const float gap = 8.0f * scale;
+    const float cellH = 58.0f * scale;
+    const float cw = (pw - 3.0f * gap) * 0.25f;
+    const float localMX = pMonitor ? static_cast<float>((m_mousePos.x - pMonitor->m_position.x) * scale) : -1000.f;
+    const float localMY = pMonitor ? static_cast<float>((m_mousePos.y - pMonitor->m_position.y) * scale) : -1000.f;
+    auto isHov = [&](float x, float y, float w, float h) {
+        return localMX >= x && localMX <= x + w && localMY >= y && localMY <= y + h;
     };
+    auto drawHoverPill = [&](float x, float y, float w, float h, float rad, float a, float ink, float tintA = 0.14f) {
+        SGLTex hp = g_texCache.getSolidPill(static_cast<int>(std::max(2.f, w)), static_cast<int>(std::max(2.f, h)), rad, 1.f, 1.f, 1.f, tintA);
+        if (hp.id) g_glassEngine.drawTextureQuad(hp.id, x, y, w, h, fbW, fbH, a, ink);
+    };
+
+    const float ease = easeOutCubic(m_ccAnimT);
+    const float expE = easeOutCubic(m_ccExpAnimT);
+    const float mainFade = ease * std::clamp(1.0f - expE * 1.45f, 0.0f, 1.0f);
+    const float subFade  = ease * std::clamp((expE - 0.18f) / 0.82f, 0.0f, 1.0f);
+    const std::array<float, 4> ccTint = m_cfg.darkMode ? std::array<float, 4>{0.16f, 0.18f, 0.24f, 1.f} : std::array<float, 4>{0.95f, 0.96f, 0.99f, 1.f};
+    auto acc = m_cfg.accentRgb();
 
     auto drawGlass = [&](float x, float y, float w, float h, float rad, float re) {
         float sc = 0.94f + 0.06f * re;
-        float sw = w * sc;
-        float sh = h * sc;
+        float sw = w * sc, sh = h * sc;
         SGlassParams gp;
-        gp.x = x + (w - sw) * 0.5f;
-        gp.y = y + (h - sh) * 0.5f;
-        gp.w = sw;
-        gp.h = sh;
+        gp.x = x + (w - sw) * 0.5f; gp.y = y + (h - sh) * 0.5f; gp.w = sw; gp.h = sh;
         gp.radii = {rad * sc, rad * sc, rad * sc, rad * sc};
-        gp.tintColor = m_cfg.darkMode ? std::array<float, 4>{0.18f, 0.20f, 0.26f, 1.f} : std::array<float, 4>{0.95f, 0.96f, 0.99f, 1.f};
+        gp.tintColor = ccTint;
         gp.tintAmount = m_cfg.glassTint; gp.bezel = m_cfg.glassBezel * scale; gp.thickness = m_cfg.glassThickness * scale;
-        gp.ior = m_cfg.glassIor; gp.dispersion = m_cfg.glassDispersion; gp.frost = m_cfg.glassFrost * scale; gp.rim = m_cfg.glassRim;
+        gp.ior = m_cfg.glassIor; gp.dispersion = m_cfg.glassDispersion; gp.frost = m_cfg.glassFrost * scale * (0.4f + 0.6f * re); gp.rim = m_cfg.glassRim;
         gp.saturation = m_cfg.glassSaturation; gp.glassPad = 8.f * scale; gp.shadowAmt = m_cfg.glassShadow; gp.opacity = re;
         g_glassEngine.drawGlassCard(gp, fbW, fbH);
     };
 
-    const float colW = (pw - gap) * 0.5f;
-    const float rx = bx + colW + gap;
-    const float expEase = easeOutCubic(m_ccExpAnimT);
-    float expH = 0.0f;
-    if (expEase > 0.005f) {
-        if (m_ccExpanded == "net") expH = (44.f + std::max<size_t>(1, std::min<size_t>(4, snap.wifiNets.size())) * 28.f + 30.f) * scale * expEase;
-        else if (m_ccExpanded == "bt") expH = (44.f + std::max<size_t>(1, std::min<size_t>(4, snap.btDevices.size())) * 28.f + 30.f) * scale * expEase;
-        else if (m_ccExpanded == "sound") expH = (56.f + std::min<size_t>(3, snap.audioSinks.size()) * 26.f + std::min<size_t>(2, snap.audioSources.size()) * 26.f + 28.f) * scale * expEase;
-        else if (m_ccExpanded == "display") expH = 84.f * scale * expEase;
-    }
-    const bool expTop = (m_ccExpanded == "net" || m_ccExpanded == "bt");
-    const float topShift = expTop ? expH + gap * expEase : 0.0f;
-
-    const std::array<float, 4> ccTint = m_cfg.darkMode ? std::array<float, 4>{0.18f, 0.20f, 0.26f, 1.f} : std::array<float, 4>{0.95f, 0.96f, 0.99f, 1.f};
-
-    // Row 0: Wi-Fi + Media
-    if (float r0 = rowEase(0); r0 > 0.005f) {
-        float dy = -14.0f * scale * (1.0f - r0);
-        float y0 = by + dy;
-        drawGlass(bx, y0, colW, 56.f * scale, 28.f * scale, r0);
-        float netInk = g_glassEngine.adaptiveInk("cc_net", bx, y0, colW, 56.f * scale, fbW, fbH, ccTint, m_cfg.glassTint);
-        m_ccHits.push_back({bx, y0, 48.f * scale, 56.f * scale, "wifi"});
-        m_ccHits.push_back({bx + 48.f * scale, y0, colW - 48.f * scale, 56.f * scale, "exp_net"});
-        bool netOn = (snap.wifiEnabled || snap.ethConnected);
-        SGLTex wfCircle = g_texCache.getSolidPill(38, 38, 19.f, netOn ? 1.f : 0.3f, netOn ? 1.f : 0.3f, netOn ? 1.f : 0.35f, netOn ? 1.f : 0.3f);
-        if (wfCircle.id) g_glassEngine.drawTextureQuad(wfCircle.id, bx + 9, y0 + 9, 38, 38, fbW, fbH, r0, netOn ? 0.0f : netInk);
-        SGLTex wfIco = g_texCache.getSvgTinted(resolveIcon("network-wireless-connected.svg", "/usr/share/icons/MacTahoe/status/16/network-wireless-connected.svg"), 18, 18, netOn ? 0.04f : 1.f, netOn ? 0.52f : 1.f, 1.f, 1.f);
-        if (wfIco.id) g_glassEngine.drawTextureQuad(wfIco.id, bx + 19, y0 + 19, 18, 18, fbW, fbH, r0, netOn ? 0.0f : netInk);
-        SGLTex wfLbl = g_texCache.getText("Network", "SF Pro Text Bold 10", 1, 1, 1, 0.96f, false);
-        std::string netSub = snap.wifiEnabled ? snap.wifiSsid : (snap.ethConnected ? "Wired" : "Off");
-        SGLTex wfSub = g_texCache.getText(netSub, "SF Pro Text 8", 1, 1, 1, 0.72f, false);
-        SGLTex chevN = g_texCache.getText(m_ccExpanded == "net" ? "⌄" : "›", "SF Pro Text Bold 11", 1, 1, 1, 0.65f, false);
-        if (wfLbl.id) g_glassEngine.drawTextureQuad(wfLbl.id, bx + 54, y0 + 11, static_cast<float>(wfLbl.w), static_cast<float>(wfLbl.h), fbW, fbH, r0, netInk);
-        if (wfSub.id) g_glassEngine.drawTextureQuad(wfSub.id, bx + 54, y0 + 30, std::min(78.f, (float)wfSub.w), static_cast<float>(wfSub.h), fbW, fbH, r0, netInk);
-        if (chevN.id) g_glassEngine.drawTextureQuad(chevN.id, bx + colW - 18.f * scale, y0 + 18.f * scale, (float)chevN.w, (float)chevN.h, fbW, fbH, r0, netInk);
-
-        drawGlass(rx, y0, colW, 122.f * scale, 24.f * scale, r0);
-        float medInk = g_glassEngine.adaptiveInk("cc_media", rx, y0, colW, 122.f * scale, fbW, fbH, ccTint, m_cfg.glassTint);
-        SGLTex mTitle = g_texCache.getText(snap.mediaTitle, "SF Pro Text Bold 10", 1, 1, 1, 0.96f, false);
-        SGLTex mArt = g_texCache.getText(snap.mediaArtist, "SF Pro Text 8", 1, 1, 1, 0.7f, false);
-        if (mTitle.id) g_glassEngine.drawTextureQuad(mTitle.id, rx + 14, y0 + 16, std::min(colW - 28, (float)mTitle.w), static_cast<float>(mTitle.h), fbW, fbH, r0, medInk);
-        if (mArt.id && !snap.mediaArtist.empty()) g_glassEngine.drawTextureQuad(mArt.id, rx + 14, y0 + 36, std::min(colW - 28, (float)mArt.w), static_cast<float>(mArt.h), fbW, fbH, r0, medInk);
-        SGLTex prevI = g_texCache.getSvgTinted(resolveIcon("media-skip-backward.svg", "/usr/share/icons/MacTahoe/status/16/media-skip-backward.svg"), 16, 16, 1, 1, 1, 0.95f);
-        SGLTex playI = g_texCache.getSvgTinted(snap.mediaPlaying ? resolveIcon("media-playback-pause.svg", "/usr/share/icons/MacTahoe/status/16/media-playback-pause.svg") : resolveIcon("media-playback-start.svg", "/usr/share/icons/MacTahoe/status/16/media-playback-start.svg"), 18, 18, 1, 1, 1, 0.98f);
-        SGLTex nextI = g_texCache.getSvgTinted(resolveIcon("media-skip-forward.svg", "/usr/share/icons/MacTahoe/status/16/media-skip-forward.svg"), 16, 16, 1, 1, 1, 0.95f);
-        if (prevI.id) { g_glassEngine.drawTextureQuad(prevI.id, rx + 26, y0 + 84, 16, 16, fbW, fbH, r0); m_ccHits.push_back({rx + 20, y0 + 78, 28, 28, "prev"}); }
-        if (playI.id) { g_glassEngine.drawTextureQuad(playI.id, rx + colW * 0.5f - 9, y0 + 83, 18, 18, fbW, fbH, r0); m_ccHits.push_back({rx + colW * 0.5f - 15, y0 + 78, 30, 28, "play"}); }
-        if (nextI.id) { g_glassEngine.drawTextureQuad(nextI.id, rx + colW - 42, y0 + 84, 16, 16, fbW, fbH, r0); m_ccHits.push_back({rx + colW - 48, y0 + 78, 28, 28, "next"}); }
-    }
-
-    // Row 1: Bluetooth
-    if (float r1 = rowEase(1); r1 > 0.005f) {
-        float dy = -14.0f * scale * (1.0f - r1);
-        const float btY = by + 66.f * scale + dy;
-        drawGlass(bx, btY, colW, 56.f * scale, 28.f * scale, r1);
-        m_ccHits.push_back({bx, btY, 48.f * scale, 56.f * scale, "bt"});
-        m_ccHits.push_back({bx + 48.f * scale, btY, colW - 48.f * scale, 56.f * scale, "exp_bt"});
-        SGLTex btCircle = g_texCache.getSolidPill(38, 38, 19.f, snap.btEnabled ? 1.f : 0.3f, snap.btEnabled ? 1.f : 0.3f, snap.btEnabled ? 1.f : 0.35f, snap.btEnabled ? 1.f : 0.3f);
-        if (btCircle.id) g_glassEngine.drawTextureQuad(btCircle.id, bx + 9, btY + 9, 38, 38, fbW, fbH, r1);
-        SGLTex btIco = g_texCache.getSvgTinted(resolveIcon("bluetooth-active.svg", "/usr/share/icons/MacTahoe/status/16/bluetooth-active.svg"), 18, 18, snap.btEnabled ? 0.04f : 1.f, snap.btEnabled ? 0.52f : 1.f, 1.f, 1.f);
-        if (btIco.id) g_glassEngine.drawTextureQuad(btIco.id, bx + 19, btY + 19, 18, 18, fbW, fbH, r1);
-        SGLTex btLbl = g_texCache.getText("Bluetooth", "SF Pro Text Bold 10", 1, 1, 1, 0.96f, false);
-        SGLTex btSub = g_texCache.getText(snap.btEnabled ? "On" : "Off", "SF Pro Text 8", 1, 1, 1, 0.72f, false);
-        SGLTex chevB = g_texCache.getText(m_ccExpanded == "bt" ? "⌄" : "›", "SF Pro Text Bold 11", 1, 1, 1, 0.65f, false);
-        if (btLbl.id) g_glassEngine.drawTextureQuad(btLbl.id, bx + 54, btY + 11, static_cast<float>(btLbl.w), static_cast<float>(btLbl.h), fbW, fbH, r1);
-        if (btSub.id) g_glassEngine.drawTextureQuad(btSub.id, bx + 54, btY + 30, static_cast<float>(btSub.w), static_cast<float>(btSub.h), fbW, fbH, r1);
-        if (chevB.id) g_glassEngine.drawTextureQuad(chevB.id, bx + colW - 18.f * scale, btY + 18.f * scale, (float)chevB.w, (float)chevB.h, fbW, fbH, r1);
-    }
-
-    // Row 2: Appearance + Mission Control + Screenshot
-    if (float r2 = rowEase(2); r2 > 0.005f) {
-        float dy = -14.0f * scale * (1.0f - r2);
-        const float apY = by + 132.f * scale + topShift + dy;
-        drawGlass(bx, apY, colW, 56.f * scale, 28.f * scale, r2);
-        m_ccHits.push_back({bx, apY, colW, 56.f * scale, "dark"});
-        SGLTex apCircle = g_texCache.getSolidPill(38, 38, 19.f, 0.04f, 0.52f, 1.f, 1.f);
-        if (apCircle.id) g_glassEngine.drawTextureQuad(apCircle.id, bx + 9, apY + 9, 38, 38, fbW, fbH, r2);
-        SGLTex apIco = g_texCache.getAppearanceIcon(18);
-        if (apIco.id) g_glassEngine.drawTextureQuad(apIco.id, bx + 19, apY + 19, 18, 18, fbW, fbH, r2);
-        SGLTex apLbl = g_texCache.getText("Appearance", "SF Pro Text Bold 10", 1, 1, 1, 0.96f, false);
-        SGLTex apSub = g_texCache.getText(m_cfg.darkMode ? "Dark" : "Light", "SF Pro Text 8", 1, 1, 1, 0.72f, false);
-        if (apLbl.id) g_glassEngine.drawTextureQuad(apLbl.id, bx + 54, apY + 11, static_cast<float>(apLbl.w), static_cast<float>(apLbl.h), fbW, fbH, r2);
-        if (apSub.id) g_glassEngine.drawTextureQuad(apSub.id, bx + 54, apY + 30, static_cast<float>(apSub.w), static_cast<float>(apSub.h), fbW, fbH, r2);
-
-        const float btnW = (colW - gap) * 0.5f;
-        drawGlass(rx, apY, btnW, 56.f * scale, 28.f * scale, r2);
-        m_ccHits.push_back({rx, apY, btnW, 56.f * scale, "mission"});
-        SGLTex mcI = g_texCache.getMissionIcon(20);
-        if (mcI.id) g_glassEngine.drawTextureQuad(mcI.id, rx + (btnW - 20) * 0.5f, apY + 18, 20, 20, fbW, fbH, r2);
-
-        drawGlass(rx + btnW + gap, apY, btnW, 56.f * scale, 28.f * scale, r2);
-        m_ccHits.push_back({rx + btnW + gap, apY, btnW, 56.f * scale, "shot"});
-        SGLTex shI = g_texCache.getCameraIcon(20);
-        if (shI.id) g_glassEngine.drawTextureQuad(shI.id, rx + btnW + gap + (btnW - 20) * 0.5f, apY + 18, 20, 20, fbW, fbH, r2);
-    }
-
-    const float trW = pw - 28.f * scale;
-    SGLTex trBg = g_texCache.getSolidPill(static_cast<int>(trW), 6, 3.f, 0, 0, 0, 0.35f);
-    SGLTex trFg = g_texCache.getSolidPill(64, 6, 3.f, 1, 1, 1, 0.95f);
-    SGLTex knob = g_texCache.getSolidPill(20, 16, 8.f, 1, 1, 1, 1.f);
-
-    // Row 3: Display slider
-    if (float r3 = rowEase(3); r3 > 0.005f) {
-        float dy = -14.0f * scale * (1.0f - r3);
-        const float slY1 = by + 198.f * scale + topShift + dy;
-        drawGlass(bx, slY1, pw, 62.f * scale, 22.f * scale, r3);
-        m_ccHits.push_back({bx, slY1 + 26.f * scale, pw, 36.f * scale, "bri_slider"});
-        SGLTex dLbl = g_texCache.getText("Display", "SF Pro Text Bold 9", 1, 1, 1, 0.95f, false);
-        SGLTex dChev = g_texCache.getText(m_ccExpanded == "display" ? "Scale ⌄" : "Scale ›", "SF Pro Text 8", 1, 1, 1, 0.70f, false);
-        if (dLbl.id) g_glassEngine.drawTextureQuad(dLbl.id, bx + 14, slY1 + 10, static_cast<float>(dLbl.w), static_cast<float>(dLbl.h), fbW, fbH, r3);
-        if (dChev.id) {
-            g_glassEngine.drawTextureQuad(dChev.id, bx + pw - dChev.w - 14.f * scale, slY1 + 10, (float)dChev.w, (float)dChev.h, fbW, fbH, r3);
-            m_ccHits.push_back({bx + pw - 80.f * scale, slY1, 80.f * scale, 26.f * scale, "exp_display"});
-        }
-        if (trBg.id) g_glassEngine.drawTextureQuad(trBg.id, bx + 14, slY1 + 38, trW, 6, fbW, fbH, r3);
-        if (trFg.id) g_glassEngine.drawTextureQuad(trFg.id, bx + 14, slY1 + 38, std::max(8.f, trW * snap.brightnessPct / 100.f), 6, fbW, fbH, r3);
-        if (knob.id) g_glassEngine.drawTextureQuad(knob.id, bx + 14 + (trW - 20) * (snap.brightnessPct / 100.f), slY1 + 33, 20, 16, fbW, fbH, r3);
-    }
-
-    // Row 4: Sound slider
-    const float dispShift = (m_ccExpanded == "display" ? expH + gap * expEase : 0.0f);
-    if (float r4 = rowEase(4); r4 > 0.005f) {
-        float dy = -14.0f * scale * (1.0f - r4);
-        const float slY2 = by + 270.f * scale + topShift + dispShift + dy;
-        drawGlass(bx, slY2, pw, 62.f * scale, 22.f * scale, r4);
-        m_ccHits.push_back({bx, slY2 + 26.f * scale, pw, 36.f * scale, "vol_slider"});
-        SGLTex sLbl = g_texCache.getText("Sound", "SF Pro Text Bold 9", 1, 1, 1, 0.95f, false);
-        SGLTex sDev = g_texCache.getText(m_ccExpanded == "sound" ? "Devices ⌄" : "Devices ›", "SF Pro Text 8", 1, 1, 1, 0.70f, false);
-        if (sLbl.id) g_glassEngine.drawTextureQuad(sLbl.id, bx + 14, slY2 + 10, static_cast<float>(sLbl.w), static_cast<float>(sLbl.h), fbW, fbH, r4);
-        if (sDev.id) {
-            g_glassEngine.drawTextureQuad(sDev.id, bx + pw - sDev.w - 14.f * scale, slY2 + 10, (float)sDev.w, (float)sDev.h, fbW, fbH, r4);
-            m_ccHits.push_back({bx + pw - 86.f * scale, slY2, 86.f * scale, 26.f * scale, "exp_sound"});
-        }
-        if (trBg.id) g_glassEngine.drawTextureQuad(trBg.id, bx + 14, slY2 + 38, trW, 6, fbW, fbH, r4);
-        if (trFg.id) g_glassEngine.drawTextureQuad(trFg.id, bx + 14, slY2 + 38, std::max(8.f, trW * snap.volumePct / 100.f), 6, fbW, fbH, r4);
-        if (knob.id) g_glassEngine.drawTextureQuad(knob.id, bx + 14 + (trW - 20) * (snap.volumePct / 100.f), slY2 + 33, 20, 16, fbW, fbH, r4);
-
-        // Row 5: Power Strip (Lock | Sleep | Log Out | Restart | Shut Down)
-        const float pwY = slY2 + 72.f * scale;
-        drawGlass(bx, pwY, pw, 48.f * scale, 20.f * scale, r4);
-        const float pTileW = (pw - 24.f * scale) / 5.f;
-        const char* pHits[5] = {"pwr_lock", "pwr_sleep", "pwr_logout", "pwr_reboot", "pwr_shutdown"};
-        for (int i = 0; i < 5; ++i) {
-            float tx = bx + 12.f * scale + i * pTileW;
-            SGLTex pIco = g_texCache.getPowerIcon(i, static_cast<int>(18.f * scale));
-            if (pIco.id) g_glassEngine.drawTextureQuad(pIco.id, tx + (pTileW - 18.f * scale) * 0.5f, pwY + 15.f * scale, 18.f * scale, 18.f * scale, fbW, fbH, r4);
-            m_ccHits.push_back({tx, pwY, pTileW, 48.f * scale, pHits[i]});
-        }
-    }
-
-    // GNOME-style Inline Expandable Drawer
-    const std::string& expKey = !m_ccExpanded.empty() ? m_ccExpanded : m_ccLastExpanded;
-    if (expEase > 0.01f && !expKey.empty() && expH > 10.f) {
-        float exY = by + (expTop ? 132.f * scale : (expKey == "display" ? 270.f * scale : 342.f * scale));
-        drawGlass(bx, exY, pw, expH, 20.f * scale, expEase);
-        float iy = exY + 12.f * scale;
-        auto drawExpItem = [&](const std::string& label, const std::string& hitId, bool active) {
-            if (active) {
-                SGLTex hi = g_texCache.getSolidPill(static_cast<int>(pw - 20.f * scale), static_cast<int>(24.f * scale), 8.f * scale, 0.04f, 0.52f, 1.f, 0.85f);
-                if (hi.id) g_glassEngine.drawTextureQuad(hi.id, bx + 10.f * scale, iy, pw - 20.f * scale, 24.f * scale, fbW, fbH, expEase);
-            }
-            SGLTex t = g_texCache.getText((active ? "✓ " : "   ") + label, "SF Pro Text Medium 9", 1, 1, 1, 0.95f, false);
-            if (t.id) g_glassEngine.drawTextureQuad(t.id, bx + 14.f * scale, iy + (24.f * scale - t.h) * 0.5f, std::min(pw - 28.f * scale, (float)t.w), (float)t.h, fbW, fbH, expEase);
-            m_ccHits.push_back({bx + 10.f * scale, iy, pw - 20.f * scale, 24.f * scale, hitId});
-            iy += 26.f * scale;
+    // Inline subpage (Wi-Fi / Bluetooth / Sound) with blur/unblur fade
+    if (subFade > 0.005f && !m_ccLastExpanded.empty()) {
+        const std::string& expKind = m_ccLastExpanded;
+        struct SSubRow {
+            std::string hitId;
+            bool active = false;
+            bool isHeader = false;
+            bool isPlaceholder = false;
+            SGLTex tex{};
+            float rowH = 0.f;
         };
-        if (expKey == "net") {
-            SGLTex h = g_texCache.getText("WI-FI NETWORKS", "SF Pro Text Bold 8", 1, 1, 1, 0.58f, false);
-            if (h.id) g_glassEngine.drawTextureQuad(h.id, bx + 14.f * scale, iy, (float)h.w, (float)h.h, fbW, fbH, expEase);
-            iy += 18.f * scale;
-            for (size_t i = 0; i < snap.wifiNets.size() && i < 4; ++i) {
-                drawExpItem(snap.wifiNets[i].ssid + " (" + std::to_string(snap.wifiNets[i].signal) + "%)", "cc_wifi:" + std::to_string(i), snap.wifiNets[i].active);
+        std::vector<SSubRow> rows;
+        const int rowMaxW = static_cast<int>(pw - 36.f * scale);
+        auto addHeader = [&](const char* lbl) {
+            SSubRow r;
+            r.isHeader = true;
+            r.tex = g_texCache.getText(lbl, "SF Pro Text Bold 8", 1, 1, 1, 0.58f, false);
+            r.rowH = 20.f * scale;
+            rows.push_back(std::move(r));
+        };
+        auto addPlaceholder = [&](const char* lbl) {
+            SSubRow r;
+            r.isPlaceholder = true;
+            r.tex = g_texCache.getText(lbl, "SF Pro Text 9", 1, 1, 1, 0.50f, false, rowMaxW, 1);
+            r.rowH = 28.f * scale;
+            rows.push_back(std::move(r));
+        };
+        auto addItem = [&](const std::string& label, const std::string& hitId, bool active) {
+            SSubRow r;
+            r.hitId = hitId;
+            r.active = active;
+            r.tex = g_texCache.getText((active ? "✓  " : "    ") + label, "SF Pro Text Medium 9", 1, 1, 1, 0.96f, false, rowMaxW, 2);
+            r.rowH = std::max(28.f * scale, (r.tex.id ? (float)r.tex.h : 14.f * scale) + 10.f * scale);
+            rows.push_back(std::move(r));
+        };
+
+        if (expKind == "net") {
+            for (size_t i = 0; i < snap.wifiNets.size() && i < 6; ++i) {
+                addItem(snap.wifiNets[i].ssid + " (" + std::to_string(snap.wifiNets[i].signal) + "%)", "cc_wifi:" + std::to_string(i), snap.wifiNets[i].active);
             }
-            drawExpItem("Network Settings ›", "open_net", false);
-        } else if (expKey == "bt") {
-            SGLTex h = g_texCache.getText("BLUETOOTH DEVICES", "SF Pro Text Bold 8", 1, 1, 1, 0.58f, false);
-            if (h.id) g_glassEngine.drawTextureQuad(h.id, bx + 14.f * scale, iy, (float)h.w, (float)h.h, fbW, fbH, expEase);
-            iy += 18.f * scale;
-            for (size_t i = 0; i < snap.btDevices.size() && i < 4; ++i) {
-                drawExpItem(snap.btDevices[i].name, "cc_bt:" + std::to_string(i), snap.btDevices[i].connected);
+            addItem("Wi-Fi Settings ›", "open_net", false);
+        } else if (expKind == "bt") {
+            for (size_t i = 0; i < snap.btDevices.size() && i < 6; ++i) {
+                addItem(snap.btDevices[i].name, "cc_bt:" + std::to_string(i), snap.btDevices[i].connected);
             }
-            drawExpItem("Bluetooth Settings ›", "open_bt", false);
-        } else if (expKey == "sound") {
-            SGLTex h1 = g_texCache.getText("OUTPUT", "SF Pro Text Bold 8", 1, 1, 1, 0.58f, false);
-            if (h1.id) g_glassEngine.drawTextureQuad(h1.id, bx + 14.f * scale, iy, (float)h1.w, (float)h1.h, fbW, fbH, expEase);
-            iy += 18.f * scale;
-            for (size_t i = 0; i < snap.audioSinks.size() && i < 3; ++i) {
-                drawExpItem(snap.audioSinks[i].desc, "cc_sink:" + std::to_string(i), snap.audioSinks[i].isDefault);
+            addItem("Bluetooth Settings ›", "open_bt", false);
+        } else if (expKind == "sound") {
+            addHeader("OUTPUT");
+            if (snap.audioSinks.empty()) addPlaceholder("    No output devices");
+            else for (size_t i = 0; i < snap.audioSinks.size() && i < 6; ++i) addItem(snap.audioSinks[i].desc, "cc_sink:" + std::to_string(i), snap.audioSinks[i].isDefault);
+            addHeader("INPUT");
+            if (snap.audioSources.empty()) addPlaceholder("    No input devices");
+            else for (size_t i = 0; i < snap.audioSources.size() && i < 4; ++i) addItem(snap.audioSources[i].desc, "cc_src:" + std::to_string(i), snap.audioSources[i].isDefault);
+            addItem("Sound Settings ›", "open_sound", false);
+        }
+
+        float estH = 62.f * scale;
+        for (const auto& r : rows) estH += r.rowH + (r.isHeader ? 2.f * scale : 2.f * scale);
+        float subH = std::min(estH, static_cast<float>(fbH) - 120.f * scale);
+        float subY = by + (1.0f - subFade) * 8.0f * scale;
+        drawGlass(bx, subY, pw, subH, 26.f * scale, subFade);
+        float ink = g_glassEngine.adaptiveInk("cc_sub", bx, subY, pw, subH, fbW, fbH, ccTint, m_cfg.glassTint);
+        g_glassEngine.setQuadBlur((1.0f - subFade) * 6.0f * scale);
+
+        if (isHov(bx + 6.f * scale, subY + 8.f * scale, 34.f * scale, 32.f * scale)) {
+            drawHoverPill(bx + 8.f * scale, subY + 10.f * scale, 28.f * scale, 28.f * scale, 14.f * scale, subFade, ink, 0.16f);
+        }
+        SGLTex backIco = g_texCache.getCCGlyph(16, static_cast<int>(16.f * scale), 1, 1, 1, 0.95f);
+        if (backIco.id) g_glassEngine.drawTextureQuad(backIco.id, bx + 14.f * scale, subY + 16.f * scale, 16.f * scale, 16.f * scale, fbW, fbH, subFade, ink);
+        if (!m_ccExpanded.empty()) m_ccHits.push_back({bx + 6.f * scale, subY + 8.f * scale, 34.f * scale, 32.f * scale, "cc_back"});
+
+        std::string title = (expKind == "net") ? "Wi-Fi" : (expKind == "bt" ? "Bluetooth" : "Sound");
+        SGLTex hTxt = g_texCache.getText(title, "SF Pro Text Bold 12", 1, 1, 1, 0.96f, false);
+        if (hTxt.id) g_glassEngine.drawTextureQuad(hTxt.id, bx + 38.f * scale, subY + 15.f * scale, (float)hTxt.w, (float)hTxt.h, fbW, fbH, subFade, ink);
+
+        float iy = subY + 50.f * scale;
+        for (const auto& r : rows) {
+            if (iy + r.rowH > subY + subH - 6.f * scale) break;
+            if (r.isHeader) {
+                if (r.tex.id) g_glassEngine.drawTextureQuad(r.tex.id, bx + 16.f * scale, iy + 2.f * scale, (float)r.tex.w, (float)r.tex.h, fbW, fbH, subFade, ink);
+                iy += r.rowH;
+            } else if (r.isPlaceholder) {
+                if (r.tex.id) g_glassEngine.drawTextureQuad(r.tex.id, bx + 18.f * scale, iy + (r.rowH - r.tex.h) * 0.5f, (float)r.tex.w, (float)r.tex.h, fbW, fbH, subFade, ink);
+                iy += r.rowH + 2.f * scale;
+            } else {
+                bool hov = isHov(bx + 12.f * scale, iy, pw - 24.f * scale, r.rowH);
+                if (r.active) {
+                    SGLTex hi = g_texCache.getSolidPill(static_cast<int>(pw - 24.f * scale), static_cast<int>(r.rowH), 10.f * scale, acc[0], acc[1], acc[2], 0.90f);
+                    if (hi.id) g_glassEngine.drawTextureQuad(hi.id, bx + 12.f * scale, iy, pw - 24.f * scale, r.rowH, fbW, fbH, subFade);
+                    if (hov) drawHoverPill(bx + 12.f * scale, iy, pw - 24.f * scale, r.rowH, 10.f * scale, subFade, 0.0f, 0.10f);
+                } else if (hov) {
+                    drawHoverPill(bx + 12.f * scale, iy, pw - 24.f * scale, r.rowH, 10.f * scale, subFade, ink, 0.14f);
+                }
+                if (r.tex.id) g_glassEngine.drawTextureQuad(r.tex.id, bx + 18.f * scale, iy + (r.rowH - r.tex.h) * 0.5f, (float)r.tex.w, (float)r.tex.h, fbW, fbH, subFade, r.active ? 0.0f : ink);
+                if (!m_ccExpanded.empty()) m_ccHits.push_back({bx + 12.f * scale, iy, pw - 24.f * scale, r.rowH, r.hitId});
+                iy += r.rowH + 2.f * scale;
             }
-            SGLTex h2 = g_texCache.getText("INPUT", "SF Pro Text Bold 8", 1, 1, 1, 0.58f, false);
-            if (h2.id) g_glassEngine.drawTextureQuad(h2.id, bx + 14.f * scale, iy + 4.f * scale, (float)h2.w, (float)h2.h, fbW, fbH, expEase);
-            iy += 22.f * scale;
-            for (size_t i = 0; i < snap.audioSources.size() && i < 2; ++i) {
-                drawExpItem(snap.audioSources[i].desc, "cc_src:" + std::to_string(i), snap.audioSources[i].isDefault);
+        }
+        g_glassEngine.setQuadBlur(0.0f);
+    }
+
+    if (mainFade <= 0.005f) return;
+    g_glassEngine.setQuadBlur((1.0f - mainFade) * 6.0f * scale);
+
+    // Parse active controls from m_cfg.ccControls
+    struct STileDef { std::string id; int w; int h; };
+    auto tileSize = [](const std::string& id) -> std::pair<int, int> {
+        if (id == "nowplaying") return {2, 2};
+        if (id == "sound" || id == "display" || id == "power") return {4, 1};
+        if (id == "keepawake" || id == "nightshift" || id == "airplane" || id == "screenshot") return {1, 1};
+        return {2, 1};
+    };
+
+    std::vector<std::string> activeIds;
+    {
+        std::istringstream ss(m_cfg.ccControls);
+        std::string tok;
+        while (std::getline(ss, tok, ',')) {
+            if (!tok.empty() && std::find(activeIds.begin(), activeIds.end(), tok) == activeIds.end()) {
+                activeIds.push_back(tok);
             }
-            drawExpItem("Sound Settings ›", "open_sound", false);
-        } else if (expKey == "display") {
-            drawExpItem("Scale 1.0x (Native)", "cc_scale:1.0", false);
-            drawExpItem("Scale 1.25x", "cc_scale:1.25", false);
-            drawExpItem("Display Settings ›", "open_disp", false);
         }
     }
+
+    // 4-column grid packer
+    bool occ[16][4] = {};
+    struct SPlacedTile { std::string id; int col; int row; int w; int h; };
+    std::vector<SPlacedTile> placed;
+    int maxRow = 0;
+    for (const auto& id : activeIds) {
+        auto [tw, th] = tileSize(id);
+        bool done = false;
+        for (int r = 0; r < 14 && !done; ++r) {
+            for (int c = 0; c <= 4 - tw && !done; ++c) {
+                bool fits = true;
+                for (int dr = 0; dr < th && fits; ++dr)
+                    for (int dc = 0; dc < tw && fits; ++dc)
+                        if (occ[r + dr][c + dc]) fits = false;
+                if (fits) {
+                    for (int dr = 0; dr < th; ++dr)
+                        for (int dc = 0; dc < tw; ++dc)
+                            occ[r + dr][c + dc] = true;
+                    placed.push_back({id, c, r, tw, th});
+                    maxRow = std::max(maxRow, r + th);
+                    done = true;
+                }
+            }
+        }
+    }
+
+    auto rowY = [&](int r) -> float {
+        return by + r * (cellH + gap);
+    };
+
+    auto drawPillTile = [&](float x, float y, float w, float h, float re, float ink,
+                            int glyphKind, bool active, float cr, float cg, float cb,
+                            const std::string& title, const std::string& sub,
+                            const std::string& iconHit, const std::string& bodyHit) {
+        drawGlass(x, y, w, h, h * 0.5f, re);
+        if (isHov(x, y, w, h)) {
+            drawHoverPill(x, y, w, h, h * 0.5f, re, ink, 0.10f);
+        }
+        float cS = 38.f * scale;
+        float cx = x + 10.f * scale;
+        float cy = y + (h - cS) * 0.5f;
+        SGLTex circ = g_texCache.getSolidPill(static_cast<int>(cS), static_cast<int>(cS), cS * 0.5f,
+            active ? cr : 1.f, active ? cg : 1.f, active ? cb : 1.f, active ? 0.96f : 0.14f);
+        if (circ.id) g_glassEngine.drawTextureQuad(circ.id, cx, cy, cS, cS, fbW, fbH, re, active ? 0.0f : ink);
+        if (!iconHit.empty() && isHov(x, y, 52.f * scale, h)) {
+            drawHoverPill(cx, cy, cS, cS, cS * 0.5f, re, active ? 0.0f : ink, 0.14f);
+        }
+        bool darkIcoOnWhite = (active && cr > 0.85f && cg > 0.85f && cb > 0.85f);
+        SGLTex ico = g_texCache.getCCGlyph(glyphKind, static_cast<int>(18.f * scale),
+            darkIcoOnWhite ? acc[0] : 1.f, darkIcoOnWhite ? acc[1] : 1.f, darkIcoOnWhite ? acc[2] : 1.f, 0.98f);
+        if (ico.id) g_glassEngine.drawTextureQuad(ico.id, cx + (cS - 18.f * scale) * 0.5f, cy + (cS - 18.f * scale) * 0.5f, 18.f * scale, 18.f * scale, fbW, fbH, re, (active || darkIcoOnWhite) ? 0.0f : ink);
+
+        float tx = cx + cS + 8.f * scale;
+        float twMax = std::max(20.f, x + w - tx - 10.f * scale);
+        SGLTex t1 = g_texCache.getText(title, "SF Pro Text Bold 10", 1, 1, 1, 0.96f, false, static_cast<int>(twMax), 1);
+        SGLTex t2 = g_texCache.getText(sub, "SF Pro Text 8", 1, 1, 1, 0.70f, false, static_cast<int>(twMax), 1);
+        if (t1.id) g_glassEngine.drawTextureQuad(t1.id, tx, y + 12.f * scale, (float)t1.w, (float)t1.h, fbW, fbH, re, ink);
+        if (t2.id) g_glassEngine.drawTextureQuad(t2.id, tx, y + 31.f * scale, (float)t2.w, (float)t2.h, fbW, fbH, re, ink);
+
+        if (m_ccExpanded.empty()) {
+            if (!iconHit.empty()) m_ccHits.push_back({x, y, 52.f * scale, h, iconHit});
+            if (!bodyHit.empty()) m_ccHits.push_back({x + (iconHit.empty() ? 0.f : 52.f * scale), y, w - (iconHit.empty() ? 0.f : 52.f * scale), h, bodyHit});
+        }
+    };
+
+    for (size_t idx = 0; idx < placed.size(); ++idx) {
+        const auto& pt = placed[idx];
+        float re = mainFade;
+        float tx = bx + pt.col * (cw + gap);
+        float ty = rowY(pt.row) - (1.0f - re) * 10.0f * scale;
+        float tw = pt.w * cw + (pt.w - 1) * gap;
+        float th = pt.h * cellH + (pt.h - 1) * gap;
+        float ink = g_glassEngine.adaptiveInk("cc_" + pt.id, tx, ty, tw, th, fbW, fbH, ccTint, m_cfg.glassTint);
+
+        if (pt.id == "wifi") {
+            bool on = snap.wifiEnabled;
+            drawPillTile(tx, ty, tw, th, re, ink, 0, on, 1.f, 1.f, 1.f,
+                "Wi-Fi", on ? (snap.wifiSsid.empty() ? "On" : snap.wifiSsid) : "Off", "wifi", "exp_net");
+        } else if (pt.id == "bluetooth") {
+            bool on = snap.btEnabled;
+            drawPillTile(tx, ty, tw, th, re, ink, 1, on, 1.f, 1.f, 1.f,
+                "Bluetooth", on ? "On" : "Off", "bt", "exp_bt");
+        } else if (pt.id == "focus") {
+            drawPillTile(tx, ty, tw, th, re, ink, 3, m_cfg.notifDnd, 0.69f, 0.32f, 0.87f,
+                "Focus", m_cfg.notifDnd ? "On" : "Off", "", "cc_focus");
+        } else if (pt.id == "gaming") {
+            drawPillTile(tx, ty, tw, th, re, ink, 4, m_cfg.gameMode, 0.19f, 0.82f, 0.35f,
+                "Game Mode", m_cfg.gameMode ? "On" : (m_cfg.gameModeAuto ? "Auto" : "Off"), "", "cc_gaming");
+        } else if (pt.id == "record") {
+            char rbuf[24];
+            std::snprintf(rbuf, sizeof(rbuf), "%02d:%02d", snap.recSeconds / 60, snap.recSeconds % 60);
+            drawPillTile(tx, ty, tw, th, re, ink, snap.isRecording ? 6 : 5, snap.isRecording, 1.0f, 0.27f, 0.23f,
+                snap.isRecording ? "Stop" : "Record", snap.isRecording ? rbuf : "Screen", "", "cc_record");
+        } else if (pt.id == "darkmode") {
+            drawPillTile(tx, ty, tw, th, re, ink, 9, m_cfg.darkMode, acc[0], acc[1], acc[2],
+                "Appearance", m_cfg.darkMode ? "Dark" : "Light", "", "dark");
+        } else if (pt.id == "keepawake" || pt.id == "nightshift" || pt.id == "airplane" || pt.id == "screenshot") {
+            float cs = std::min(tw, th);
+            float cx = tx + (tw - cs) * 0.5f;
+            drawGlass(cx, ty, cs, cs, cs * 0.5f, re);
+            if (isHov(cx, ty, cs, cs)) {
+                drawHoverPill(cx, ty, cs, cs, cs * 0.5f, re, ink, 0.12f);
+            }
+            bool active = (pt.id == "keepawake" && m_cfg.keepAwake) ||
+                          (pt.id == "nightshift" && m_cfg.nightShift) ||
+                          (pt.id == "airplane" && m_cfg.airplaneMode);
+            if (active) {
+                SGLTex actC = g_texCache.getSolidPill(static_cast<int>(cs - 10.f * scale), static_cast<int>(cs - 10.f * scale), (cs - 10.f * scale) * 0.5f,
+                    pt.id == "nightshift" ? 1.0f : acc[0], pt.id == "nightshift" ? 0.62f : acc[1], pt.id == "nightshift" ? 0.12f : acc[2], 0.90f);
+                if (actC.id) g_glassEngine.drawTextureQuad(actC.id, cx + 5.f * scale, ty + 5.f * scale, cs - 10.f * scale, cs - 10.f * scale, fbW, fbH, re);
+            }
+            int gk = (pt.id == "keepawake") ? 8 : (pt.id == "nightshift" ? 7 : (pt.id == "airplane" ? 2 : 44));
+            SGLTex ico = g_texCache.getCCGlyph(gk, static_cast<int>(20.f * scale), 1, 1, 1, 0.96f);
+            if (ico.id) g_glassEngine.drawTextureQuad(ico.id, cx + (cs - 20.f * scale) * 0.5f, ty + (cs - 20.f * scale) * 0.5f, 20.f * scale, 20.f * scale, fbW, fbH, re, active ? 0.0f : ink);
+            m_ccHits.push_back({cx, ty, cs, cs, "cc_" + pt.id});
+        } else if (pt.id == "nowplaying") {
+            drawGlass(tx, ty, tw, th, 24.f * scale, re);
+            float artS = 46.f * scale;
+            SGLTex art = (!snap.mediaArtPath.empty()) ? g_texCache.getImageBox(snap.mediaArtPath, static_cast<int>(artS), static_cast<int>(artS), 11.f * scale) : SGLTex{};
+            if (art.id) {
+                g_glassEngine.drawTextureQuad(art.id, tx + 12.f * scale, ty + 12.f * scale, artS, artS, fbW, fbH, re);
+            } else {
+                SGLTex artBg = g_texCache.getSolidPill(static_cast<int>(artS), static_cast<int>(artS), 11.f * scale, 1, 1, 1, 0.12f, 0.12f);
+                SGLTex note = g_texCache.getCCGlyph(10, static_cast<int>(22.f * scale), 1, 1, 1, 0.78f);
+                if (artBg.id) g_glassEngine.drawTextureQuad(artBg.id, tx + 12.f * scale, ty + 12.f * scale, artS, artS, fbW, fbH, re, ink);
+                if (note.id) g_glassEngine.drawTextureQuad(note.id, tx + 12.f * scale + (artS - 22.f * scale) * 0.5f, ty + 12.f * scale + (artS - 22.f * scale) * 0.5f, 22.f * scale, 22.f * scale, fbW, fbH, re, ink);
+            }
+            std::string mTitleStr = snap.mediaHasPlayer ? snap.mediaTitle : "Now Playing";
+            SGLTex mTitle = g_texCache.getText(mTitleStr, "SF Pro Text Bold 10", 1, 1, 1, 0.96f, false, static_cast<int>(tw - 24.f * scale), 1);
+            if (mTitle.id) g_glassEngine.drawTextureQuad(mTitle.id, tx + 12.f * scale, ty + 64.f * scale, (float)mTitle.w, (float)mTitle.h, fbW, fbH, re, ink);
+            if (snap.mediaHasPlayer && !snap.mediaArtist.empty()) {
+                SGLTex mArt = g_texCache.getText(snap.mediaArtist, "SF Pro Text 8", 1, 1, 1, 0.68f, false, static_cast<int>(tw - 24.f * scale), 1);
+                if (mArt.id) g_glassEngine.drawTextureQuad(mArt.id, tx + 12.f * scale, ty + 81.f * scale, (float)mArt.w, (float)mArt.h, fbW, fbH, re, ink);
+            }
+            SGLTex prevI = g_texCache.getCCGlyph(21, static_cast<int>(16.f * scale), 1, 1, 1, 0.92f);
+            SGLTex playI = g_texCache.getCCGlyph(snap.mediaPlaying ? 23 : 22, static_cast<int>(18.f * scale), 1, 1, 1, 0.98f);
+            SGLTex nextI = g_texCache.getCCGlyph(24, static_cast<int>(16.f * scale), 1, 1, 1, 0.92f);
+            float byBtn = ty + th - 28.f * scale;
+            if (isHov(tx + 16.f * scale, byBtn - 6.f * scale, 32.f * scale, 28.f * scale)) {
+                drawHoverPill(tx + 18.f * scale, byBtn - 5.f * scale, 28.f * scale, 26.f * scale, 13.f * scale, re, ink, 0.14f);
+            }
+            if (prevI.id) { g_glassEngine.drawTextureQuad(prevI.id, tx + 24.f * scale, byBtn, 16.f * scale, 16.f * scale, fbW, fbH, re, ink); m_ccHits.push_back({tx + 16.f * scale, byBtn - 6.f * scale, 32.f * scale, 28.f * scale, "prev"}); }
+            if (isHov(tx + tw * 0.5f - 16.f * scale, byBtn - 6.f * scale, 32.f * scale, 28.f * scale)) {
+                drawHoverPill(tx + tw * 0.5f - 14.f * scale, byBtn - 5.f * scale, 28.f * scale, 26.f * scale, 13.f * scale, re, ink, 0.16f);
+            }
+            if (playI.id) { g_glassEngine.drawTextureQuad(playI.id, tx + tw * 0.5f - 9.f * scale, byBtn - 1.f * scale, 18.f * scale, 18.f * scale, fbW, fbH, re, ink); m_ccHits.push_back({tx + tw * 0.5f - 16.f * scale, byBtn - 6.f * scale, 32.f * scale, 28.f * scale, "play"}); }
+            if (isHov(tx + tw - 48.f * scale, byBtn - 6.f * scale, 32.f * scale, 28.f * scale)) {
+                drawHoverPill(tx + tw - 46.f * scale, byBtn - 5.f * scale, 28.f * scale, 26.f * scale, 13.f * scale, re, ink, 0.14f);
+            }
+            if (nextI.id) { g_glassEngine.drawTextureQuad(nextI.id, tx + tw - 40.f * scale, byBtn, 16.f * scale, 16.f * scale, fbW, fbH, re, ink); m_ccHits.push_back({tx + tw - 48.f * scale, byBtn - 6.f * scale, 32.f * scale, 28.f * scale, "next"}); }
+        } else if (pt.id == "sound" || pt.id == "display") {
+            bool isSound = (pt.id == "sound");
+            drawGlass(tx, ty, tw, th, th * 0.5f, re);
+            SGLTex lbl = g_texCache.getText(isSound ? "Sound" : "Display", "SF Pro Text Bold 9", 1, 1, 1, 0.95f, false);
+            if (lbl.id) g_glassEngine.drawTextureQuad(lbl.id, tx + 16.f * scale, ty + 9.f * scale, (float)lbl.w, (float)lbl.h, fbW, fbH, re, ink);
+
+            float rightPad = isSound ? 46.f * scale : 16.f * scale;
+            float icoL = tx + 14.f * scale;
+            float icoR = tx + tw - rightPad - 16.f * scale;
+            float trX = icoL + 20.f * scale;
+            float trW = std::max(40.f, icoR - trX - 8.f * scale);
+            float trY = ty + 35.f * scale;
+            float val01 = isSound ? (snap.volumePct / 100.0f) : (snap.brightnessPct / 100.0f);
+
+            SGLTex iLow = g_texCache.getCCGlyph(isSound ? (snap.muted ? 13 : 11) : 14, static_cast<int>(14.f * scale), 1, 1, 1, 0.85f);
+            SGLTex iHigh = g_texCache.getCCGlyph(isSound ? 12 : 15, static_cast<int>(16.f * scale), 1, 1, 1, 0.92f);
+            if (isSound && isHov(icoL - 4.f * scale, trY - 8.f * scale, 22.f * scale, 22.f * scale)) {
+                drawHoverPill(icoL - 4.f * scale, trY - 8.f * scale, 22.f * scale, 22.f * scale, 11.f * scale, re, ink, 0.16f);
+            }
+            if (iLow.id) g_glassEngine.drawTextureQuad(iLow.id, icoL, trY - 4.f * scale, 14.f * scale, 14.f * scale, fbW, fbH, re, ink);
+            if (isSound) m_ccHits.push_back({icoL - 4.f * scale, trY - 8.f * scale, 22.f * scale, 22.f * scale, "cc_mute"});
+            if (iHigh.id) g_glassEngine.drawTextureQuad(iHigh.id, icoR, trY - 5.f * scale, 16.f * scale, 16.f * scale, fbW, fbH, re, ink);
+
+            SGLTex trBg = g_texCache.getSolidPill(static_cast<int>(trW), 6, 3.f, 0, 0, 0, 0.34f);
+            SGLTex trFg = g_texCache.getSolidPill(64, 6, 3.f, 1, 1, 1, 0.96f);
+            if (trBg.id) g_glassEngine.drawTextureQuad(trBg.id, trX, trY, trW, 6.f * scale, fbW, fbH, re);
+            if (trFg.id) g_glassEngine.drawTextureQuad(trFg.id, trX, trY, std::max(6.f * scale, trW * val01), 6.f * scale, fbW, fbH, re);
+            m_ccHits.push_back({trX - 6.f * scale, ty + 20.f * scale, trW + 12.f * scale, th - 20.f * scale, isSound ? "vol_slider" : "bri_slider"});
+
+            if (isSound) {
+                float obS = 30.f * scale;
+                float obX = tx + tw - obS - 10.f * scale;
+                float obY = ty + (th - obS) * 0.5f;
+                bool hovOb = isHov(obX, obY, obS, obS);
+                SGLTex obBg = g_texCache.getSolidPill(static_cast<int>(obS), static_cast<int>(obS), obS * 0.5f, 1, 1, 1, hovOb ? 0.24f : 0.14f);
+                SGLTex obIco = g_texCache.getCCGlyph(45, static_cast<int>(16.f * scale), 1, 1, 1, 0.94f);
+                if (obBg.id) g_glassEngine.drawTextureQuad(obBg.id, obX, obY, obS, obS, fbW, fbH, re, ink);
+                if (obIco.id) g_glassEngine.drawTextureQuad(obIco.id, obX + (obS - 16.f * scale) * 0.5f, obY + (obS - 16.f * scale) * 0.5f, 16.f * scale, 16.f * scale, fbW, fbH, re, ink);
+                m_ccHits.push_back({obX, obY, obS, obS, "exp_sound"});
+            }
+        } else if (pt.id == "power") {
+            drawGlass(tx, ty, tw, th, th * 0.5f, re);
+            const float pTileW = (tw - 24.f * scale) / 5.f;
+            const char* pHits[5] = {"pwr_lock", "pwr_sleep", "pwr_logout", "pwr_reboot", "pwr_shutdown"};
+            for (int i = 0; i < 5; ++i) {
+                float pxBtn = tx + 12.f * scale + i * pTileW;
+                if (isHov(pxBtn, ty, pTileW, th)) {
+                    drawHoverPill(pxBtn + 4.f * scale, ty + 8.f * scale, pTileW - 8.f * scale, th - 16.f * scale, 12.f * scale, re, ink, 0.16f);
+                }
+                SGLTex pIco = g_texCache.getPowerIcon(i, static_cast<int>(18.f * scale));
+                if (pIco.id) g_glassEngine.drawTextureQuad(pIco.id, pxBtn + (pTileW - 18.f * scale) * 0.5f, ty + (th - 18.f * scale) * 0.5f, 18.f * scale, 18.f * scale, fbW, fbH, re, ink);
+                m_ccHits.push_back({pxBtn, ty, pTileW, th, pHits[i]});
+            }
+        }
+
+        if (m_ccEditMode) {
+            SGLTex rmBg = g_texCache.getSolidPill(20, 20, 10.f, 0.90f, 0.92f, 0.96f, 0.95f);
+            SGLTex rmIco = g_texCache.getCCGlyph(27, static_cast<int>(12.f * scale), 0.15f, 0.22f, 0.35f, 1.f);
+            if (rmBg.id) g_glassEngine.drawTextureQuad(rmBg.id, tx - 4.f * scale, ty - 4.f * scale, 20.f * scale, 20.f * scale, fbW, fbH, re);
+            if (rmIco.id) g_glassEngine.drawTextureQuad(rmIco.id, tx, ty, 12.f * scale, 12.f * scale, fbW, fbH, re);
+            m_ccHits.push_back({tx - 6.f * scale, ty - 6.f * scale, 26.f * scale, 26.f * scale, "cc_rem:" + pt.id});
+        }
+    }
+
+    float curY = rowY(maxRow) + 4.f * scale;
+
+    // Edit Mode: Unused Controls Shelf
+    if (m_ccEditMode) {
+        static const std::pair<const char*, const char*> kCatalog[] = {
+            {"wifi", "Wi-Fi"}, {"bluetooth", "Bluetooth"}, {"airplane", "Airplane"}, {"focus", "Focus"},
+            {"gaming", "Game Mode"}, {"record", "Record"}, {"nightshift", "Night Shift"}, {"keepawake", "Keep Awake"},
+            {"darkmode", "Appearance"}, {"screenshot", "Screenshot"}, {"nowplaying", "Now Playing"},
+            {"sound", "Sound"}, {"display", "Display"}, {"power", "Power"}
+        };
+        float cx = bx, cy = curY;
+        for (const auto& [cid, cname] : kCatalog) {
+            if (std::find(activeIds.begin(), activeIds.end(), cid) != activeIds.end()) continue;
+            SGLTex lbl = g_texCache.getText(std::string("+ ") + cname, "SF Pro Text Medium 8", 1, 1, 1, 0.94f, false);
+            float chipW = (lbl.id ? lbl.w : 44.f) + 18.f * scale;
+            float chipH = 24.f * scale;
+            if (cx + chipW > bx + pw) { cx = bx; cy += chipH + 6.f * scale; }
+            drawGlass(cx, cy, chipW, chipH, chipH * 0.5f, ease);
+            if (lbl.id) g_glassEngine.drawTextureQuad(lbl.id, cx + 9.f * scale, cy + (chipH - lbl.h) * 0.5f, (float)lbl.w, (float)lbl.h, fbW, fbH, ease);
+            m_ccHits.push_back({cx, cy, chipW, chipH, std::string("cc_add:") + cid});
+            cx += chipW + 6.f * scale;
+        }
+        curY = cy + 32.f * scale;
+    }
+
+    // Bottom "Edit Controls" / "Done" pill
+    const float btnH = 28.f * scale;
+    const float btnW = 112.f * scale;
+    const float btnX = bx + (pw - btnW) * 0.5f;
+    drawGlass(btnX, curY, btnW, btnH, btnH * 0.5f, mainFade);
+    if (isHov(btnX, curY, btnW, btnH)) {
+        drawHoverPill(btnX, curY, btnW, btnH, btnH * 0.5f, mainFade, 0.0f, 0.12f);
+    }
+    SGLTex edLbl = g_texCache.getText(m_ccEditMode ? "Done" : "Edit Controls", "SF Pro Text Medium 9", 1, 1, 1, 0.95f, false);
+    if (edLbl.id) g_glassEngine.drawTextureQuad(edLbl.id, btnX + (btnW - edLbl.w) * 0.5f, curY + (btnH - edLbl.h) * 0.5f, (float)edLbl.w, (float)edLbl.h, fbW, fbH, mainFade);
+    if (m_ccExpanded.empty()) m_ccHits.push_back({btnX, curY, btnW, btnH, "cc_edit_toggle"});
+    g_glassEngine.setQuadBlur(0.0f);
 }
 
 void CShellOverlay::drawDropdownMenu(PHLMONITOR pMonitor, int fbW, int fbH, float scale) {
     m_menuHits.clear();
     m_submenuHits.clear();
     const float ease = easeOutCubic(m_menuVis);
+    g_glassEngine.setQuadBlur((1.0f - ease) * 5.0f * scale);
 
     if (m_activeAppMenu.rfind("appmenu:", 0) == 0) {
         size_t menuIdx = 0;
@@ -1613,6 +1884,7 @@ void CShellOverlay::drawDropdownMenu(PHLMONITOR pMonitor, int fbW, int fbH, floa
         gp.ior = m_cfg.glassIor; gp.dispersion = m_cfg.glassDispersion; gp.frost = m_cfg.glassFrost * scale; gp.rim = m_cfg.glassRim;
         gp.saturation = m_cfg.glassSaturation; gp.glassPad = 10.f * scale; gp.shadowAmt = m_cfg.glassShadow; gp.opacity = ease;
         g_glassEngine.drawGlassCard(gp, fbW, fbH);
+        const float menuInk = g_glassEngine.adaptiveInk("app_menu_popup", mx, my, mw, mh, fbW, fbH, gp.tintColor, m_cfg.glassTint);
 
         const float localMX = static_cast<float>((m_mousePos.x - pMonitor->m_position.x) * scale);
         const float localMY = static_cast<float>((m_mousePos.y - pMonitor->m_position.y) * scale);
@@ -1623,7 +1895,7 @@ void CShellOverlay::drawDropdownMenu(PHLMONITOR pMonitor, int fbW, int fbH, floa
             const auto& it = items[i];
             if (it.isSep) {
                 SGLTex sep = g_texCache.getSolidPill(static_cast<int>(mw - 20), 1, 0.f, 1, 1, 1, 0.16f);
-                if (sep.id) g_glassEngine.drawTextureQuad(sep.id, mx + 10, cy + 4.f * scale, mw - 20, 1, fbW, fbH, ease);
+                if (sep.id) g_glassEngine.drawTextureQuad(sep.id, mx + 10, cy + 4.f * scale, mw - 20, 1, fbW, fbH, ease, menuInk);
                 cy += 9.0f * scale;
                 continue;
             }
@@ -1637,16 +1909,17 @@ void CShellOverlay::drawDropdownMenu(PHLMONITOR pMonitor, int fbW, int fbH, floa
                 }
             }
             const float ta = it.enabled ? 0.96f : 0.38f;
+            const float itemInk = hov ? 0.0f : menuInk;
             SGLTex txt = g_texCache.getText(it.label, "SF Pro Text Medium 10", 1, 1, 1, ta, false);
             if (txt.id) {
-                g_glassEngine.drawTextureQuad(txt.id, mx + 14, cy + (26.f * scale - txt.h) * 0.5f, static_cast<float>(txt.w), static_cast<float>(txt.h), fbW, fbH, ease);
+                g_glassEngine.drawTextureQuad(txt.id, mx + 14, cy + (26.f * scale - txt.h) * 0.5f, static_cast<float>(txt.w), static_cast<float>(txt.h), fbW, fbH, ease, itemInk);
             }
             if (it.hasSubmenu) {
                 SGLTex arr = g_texCache.getText("›", "SF Pro Text Bold 11", 1, 1, 1, ta * 0.85f, false);
-                if (arr.id) g_glassEngine.drawTextureQuad(arr.id, mx + mw - 16.f * scale - arr.w, cy + (26.f * scale - arr.h) * 0.5f, static_cast<float>(arr.w), static_cast<float>(arr.h), fbW, fbH, ease);
+                if (arr.id) g_glassEngine.drawTextureQuad(arr.id, mx + mw - 16.f * scale - arr.w, cy + (26.f * scale - arr.h) * 0.5f, static_cast<float>(arr.w), static_cast<float>(arr.h), fbW, fbH, ease, itemInk);
             } else if (!it.shortcut.empty()) {
                 SGLTex st = g_texCache.getText(it.shortcut, "SF Pro Text 9", 1, 1, 1, ta * 0.62f, false);
-                if (st.id) g_glassEngine.drawTextureQuad(st.id, mx + mw - 14.f * scale - st.w, cy + (26.f * scale - st.h) * 0.5f, static_cast<float>(st.w), static_cast<float>(st.h), fbW, fbH, ease);
+                if (st.id) g_glassEngine.drawTextureQuad(st.id, mx + mw - 14.f * scale - st.w, cy + (26.f * scale - st.h) * 0.5f, static_cast<float>(st.w), static_cast<float>(st.h), fbW, fbH, ease, itemInk);
             }
             if (it.enabled) {
                 m_menuHits.push_back({mx, cy, mw, 26.f * scale, "live:" + std::to_string(menuIdx) + ":" + std::to_string(i)});
@@ -1667,13 +1940,14 @@ void CShellOverlay::drawDropdownMenu(PHLMONITOR pMonitor, int fbW, int fbH, floa
             SGlassParams sgp = gp;
             sgp.x = smx; sgp.y = smy; sgp.w = smw; sgp.h = smh;
             g_glassEngine.drawGlassCard(sgp, fbW, fbH);
+            const float subInk = g_glassEngine.adaptiveInk("app_submenu_popup", smx, smy, smw, smh, fbW, fbH, sgp.tintColor, m_cfg.glassTint);
 
             float scy = smy + 6.0f * scale;
             for (size_t j = 0; j < subs.size(); ++j) {
                 const auto& sit = subs[j];
                 if (sit.isSep) {
                     SGLTex sep = g_texCache.getSolidPill(static_cast<int>(smw - 20), 1, 0.f, 1, 1, 1, 0.16f);
-                    if (sep.id) g_glassEngine.drawTextureQuad(sep.id, smx + 10, scy + 4.f * scale, smw - 20, 1, fbW, fbH, ease);
+                    if (sep.id) g_glassEngine.drawTextureQuad(sep.id, smx + 10, scy + 4.f * scale, smw - 20, 1, fbW, fbH, ease, subInk);
                     scy += 9.0f * scale;
                     continue;
                 }
@@ -1684,7 +1958,7 @@ void CShellOverlay::drawDropdownMenu(PHLMONITOR pMonitor, int fbW, int fbH, floa
                 }
                 SGLTex txt = g_texCache.getText(sit.label, "SF Pro Text Medium 10", 1, 1, 1, sit.enabled ? 0.96f : 0.38f, false);
                 if (txt.id) {
-                    g_glassEngine.drawTextureQuad(txt.id, smx + 14, scy + (26.f * scale - txt.h) * 0.5f, static_cast<float>(txt.w), static_cast<float>(txt.h), fbW, fbH, ease);
+                    g_glassEngine.drawTextureQuad(txt.id, smx + 14, scy + (26.f * scale - txt.h) * 0.5f, static_cast<float>(txt.w), static_cast<float>(txt.h), fbW, fbH, ease, shov ? 0.0f : subInk);
                 }
                 if (sit.enabled) {
                     m_submenuHits.push_back({smx, scy, smw, 26.f * scale, "livesub:" + std::to_string(menuIdx) + ":" + std::to_string(m_hoveredSubIdx) + ":" + std::to_string(j)});
@@ -1721,7 +1995,7 @@ void CShellOverlay::drawDropdownMenu(PHLMONITOR pMonitor, int fbW, int fbH, floa
         const auto& it = items[i];
         if (it.isSep) {
             SGLTex sep = g_texCache.getSolidPill(static_cast<int>(mw - 20), 1, 0.f, 1, 1, 1, 0.16f);
-            if (sep.id) g_glassEngine.drawTextureQuad(sep.id, mx + 10, cy + 4.f * scale, mw - 20, 1, fbW, fbH, ease);
+            if (sep.id) g_glassEngine.drawTextureQuad(sep.id, mx + 10, cy + 4.f * scale, mw - 20, 1, fbW, fbH, ease, menuInk);
             cy += 9.0f * scale;
             continue;
         }
@@ -1732,11 +2006,12 @@ void CShellOverlay::drawDropdownMenu(PHLMONITOR pMonitor, int fbW, int fbH, floa
         }
         SGLTex txt = g_texCache.getText(it.label, "SF Pro Text Medium 10", 1, 1, 1, 0.96f, false);
         if (txt.id) {
-            g_glassEngine.drawTextureQuad(txt.id, mx + 14, cy + (26.f * scale - txt.h) * 0.5f, static_cast<float>(txt.w), static_cast<float>(txt.h), fbW, fbH, ease);
+            g_glassEngine.drawTextureQuad(txt.id, mx + 14, cy + (26.f * scale - txt.h) * 0.5f, static_cast<float>(txt.w), static_cast<float>(txt.h), fbW, fbH, ease, hov ? 0.0f : menuInk);
         }
         m_menuHits.push_back({mx, cy, mw, 26.f * scale, it.cmd});
         cy += 26.0f * scale;
     }
+    g_glassEngine.setQuadBlur(0.0f);
 }
 
 void CShellOverlay::onMouseMove(Vector2D pos) {
@@ -1843,17 +2118,26 @@ void CShellOverlay::onMouseMove(Vector2D pos) {
         const float mx = static_cast<float>((pos.x - mon->m_position.x) * mon->m_scale);
         const float my = static_cast<float>((pos.y - mon->m_position.y) * mon->m_scale);
         if (m_settings.onMouseMove(m_cfg, mx, my)) {
+            updateCursor(mon, mx, my);
             g_pHyprRenderer->damageMonitor(mon);
             return;
         }
     }
+    {
+        const float mx = static_cast<float>((pos.x - mon->m_position.x) * mon->m_scale);
+        const float my = static_cast<float>((pos.y - mon->m_position.y) * mon->m_scale);
+        if (m_notifPanel.onMouseMove(mx, my) || (m_cfg.showWidgets && !m_hasWindows && m_widgets.onMouseMove(mx, my))) {
+            g_pHyprRenderer->damageMonitor(mon);
+        }
+    }
     if (m_dragSlider != 0 && m_controlCenterOpen) {
         const float scale = mon->m_scale;
-        const float pw = 336.0f * scale;
+        const float pw = 316.0f * scale;
         const float bx = static_cast<float>(mon->m_pixelSize.x) - pw - 14.0f * scale;
-        const float trW = pw - 28.f * scale;
+        const float trX = bx + 34.f * scale;
+        const float trW = pw - (m_dragSlider == 2 ? 104.f : 74.f) * scale;
         const float mx = static_cast<float>((pos.x - mon->m_position.x) * scale);
-        int pct = std::clamp(static_cast<int>(((mx - (bx + 14.f)) / trW) * 100.f), 5, 100);
+        int pct = std::clamp(static_cast<int>(((mx - trX) / std::max(1.f, trW)) * 100.f), 5, 100);
         if (m_dragSlider == 1) CSystemState::spawnDetached("brightnessctl set " + std::to_string(pct) + "%");
         else CSystemState::spawnDetached("wpctl set-volume @DEFAULT_AUDIO_SINK@ " + std::to_string(pct) + "%");
     }
@@ -1861,21 +2145,34 @@ void CShellOverlay::onMouseMove(Vector2D pos) {
         m_barVis > 0.01f || m_dockVis > 0.01f || m_controlCenterOpen || m_appleMenuOpen || !m_activeAppMenu.empty()) {
         g_pHyprRenderer->damageMonitor(mon);
     }
-    bool overDockIcon = false;
-    if (m_dockVis > 0.5f) {
+    {
         const float mx = static_cast<float>((pos.x - mon->m_position.x) * mon->m_scale);
         const float my = static_cast<float>((pos.y - mon->m_position.y) * mon->m_scale);
-        for (const auto& hit : m_dockHits) {
-            if (mx >= hit.x && mx <= hit.x + hit.w &&
-                my >= hit.y && my <= hit.y + hit.h) {
-                overDockIcon = true;
-                break;
-            }
-        }
+        updateCursor(mon, mx, my);
     }
-    if (overDockIcon) {
-        g_pHyprRenderer->setCursorFromName("pointer", true);
-        m_pointerCursor = true;
+}
+
+void CShellOverlay::updateCursor(PHLMONITOR mon, float mx, float my) {
+    if (!mon || m_dockDragging || isModalOpen()) return;
+    auto hitAny = [&](const std::vector<SRectHit>& list) {
+        for (const auto& h : list) {
+            if (mx >= h.x && mx <= h.x + h.w && my >= h.y && my <= h.y + h.h) return true;
+        }
+        return false;
+    };
+    bool pointer = false;
+    if (m_settings.isOpen() && m_settings.isHoveringInteractive(mx, my)) pointer = true;
+    else if (m_notifPanel.isHoveringInteractive(mx, my)) pointer = true;
+    else if ((m_appleMenuOpen || !m_activeAppMenu.empty()) && (hitAny(m_submenuHits) || hitAny(m_menuHits))) pointer = true;
+    else if (m_controlCenterOpen && hitAny(m_ccHits)) pointer = true;
+    else if (m_barVis > 0.5f && hitAny(m_barHits)) pointer = true;
+    else if (m_dockVis > 0.5f && hitAny(m_dockHits)) pointer = true;
+
+    if (pointer) {
+        if (!m_pointerCursor) {
+            g_pHyprRenderer->setCursorFromName("pointer", true);
+            m_pointerCursor = true;
+        }
     } else if (m_pointerCursor) {
         g_pHyprRenderer->setCursorFromName("left_ptr", true);
         m_pointerCursor = false;
@@ -1896,6 +2193,15 @@ void CShellOverlay::onMouseAxis(Event::SCallbackInfo& info, IPointer::SAxisEvent
         const float mx = static_cast<float>((m_mousePos.x - mon->m_position.x) * mon->m_scale);
         const float my = static_cast<float>((m_mousePos.y - mon->m_position.y) * mon->m_scale);
         if (m_settings.onMouseAxis(mx, my, static_cast<float>(e.delta))) {
+            info.cancelled = true;
+            g_pHyprRenderer->damageMonitor(mon);
+            return;
+        }
+    }
+    if (m_notifPanel.isOpen()) {
+        const float mx = static_cast<float>((m_mousePos.x - mon->m_position.x) * mon->m_scale);
+        const float my = static_cast<float>((m_mousePos.y - mon->m_position.y) * mon->m_scale);
+        if (m_notifPanel.onMouseAxis(mx, my, static_cast<float>(e.delta))) {
             info.cancelled = true;
             g_pHyprRenderer->damageMonitor(mon);
             return;
@@ -1937,7 +2243,7 @@ void CShellOverlay::onMouseButton(Event::SCallbackInfo& info, IPointer::SButtonE
     if (m_settings.isOpen()) {
         const float mx = static_cast<float>((m_mousePos.x - mon->m_position.x) * mon->m_scale);
         const float my = static_cast<float>((m_mousePos.y - mon->m_position.y) * mon->m_scale);
-        if (m_settings.onMouseButton(m_cfg, g_sysState.snapshot(), mx, my, e.state == WL_POINTER_BUTTON_STATE_PRESSED)) {
+        if (m_settings.onMouseButton(m_cfg, g_sysState.snapshot(), m_notifs, m_widgets, mx, my, e.state == WL_POINTER_BUTTON_STATE_PRESSED)) {
             info.cancelled = true;
             g_pHyprRenderer->damageMonitor(mon);
             return;
@@ -2044,7 +2350,7 @@ void CShellOverlay::onMouseButton(Event::SCallbackInfo& info, IPointer::SButtonE
         closePopups();
         if (id == "internal:dark") { m_cfg.darkMode = !m_cfg.darkMode; m_cfg.save(); }
         else if (id == "internal:settings") toggleSettings();
-        else if (id == "internal:about") { m_settings.openTab(9); }
+        else if (id == "internal:about") { m_settings.openTab(TAB_ABOUT); }
         else if (id == "internal:capture") { openCapture(ECaptureStartMode::Default); }
         else if (id == "internal:record") { toggleRecord(); }
         else if (id == "internal:colorpicker") { openCapture(ECaptureStartMode::ColorPicker); }
@@ -2067,24 +2373,70 @@ void CShellOverlay::onMouseButton(Event::SCallbackInfo& info, IPointer::SButtonE
         } else if (id == "bt") {
             auto s = g_sysState.snapshot();
             CSystemState::spawnDetached(s.btEnabled ? "bluetoothctl power off" : "bluetoothctl power on");
-        } else if (id == "exp_net") { m_ccExpanded = (m_ccExpanded == "net" ? "" : "net"); }
-        else if (id == "exp_bt") { m_ccExpanded = (m_ccExpanded == "bt" ? "" : "bt"); }
-        else if (id == "exp_sound") { m_ccExpanded = (m_ccExpanded == "sound" ? "" : "sound"); }
+        } else if (id == "cc_back") {
+            m_ccExpanded.clear();
+        } else if (id == "cc_edit_toggle") {
+            m_ccEditMode = !m_ccEditMode;
+        } else if (id.rfind("cc_rem:", 0) == 0) {
+            std::string rem = id.substr(7);
+            std::istringstream ss(m_cfg.ccControls);
+            std::string tok, out;
+            while (std::getline(ss, tok, ',')) {
+                if (!tok.empty() && tok != rem) {
+                    if (!out.empty()) out += ",";
+                    out += tok;
+                }
+            }
+            m_cfg.ccControls = out;
+            m_cfg.save();
+        } else if (id.rfind("cc_add:", 0) == 0) {
+            std::string add = id.substr(7);
+            if (!m_cfg.ccControls.empty()) m_cfg.ccControls += ",";
+            m_cfg.ccControls += add;
+            m_cfg.save();
+        } else if (id == "cc_focus") {
+            m_cfg.notifDnd = !m_cfg.notifDnd;
+            m_cfg.save();
+            m_notifs.setOptions(m_cfg.notifDnd, m_cfg.notifSound, m_cfg.notifBanners);
+        } else if (id == "cc_gaming") {
+            m_cfg.gameMode = !m_cfg.gameMode;
+            m_cfg.save();
+            g_sysState.setGameMode(m_cfg.gameMode);
+        } else if (id == "cc_record") {
+            closePopups();
+            toggleRecord();
+        } else if (id == "cc_keepawake") {
+            m_cfg.keepAwake = !m_cfg.keepAwake;
+            m_cfg.save();
+            g_sysState.setKeepAwake(m_cfg.keepAwake);
+        } else if (id == "cc_nightshift") {
+            m_cfg.nightShift = !m_cfg.nightShift;
+            m_cfg.save();
+            g_sysState.setNightShift(m_cfg.nightShift, m_cfg.nightShiftTemp);
+        } else if (id == "cc_airplane") {
+            m_cfg.airplaneMode = !m_cfg.airplaneMode;
+            m_cfg.save();
+            g_sysState.setAirplaneMode(m_cfg.airplaneMode);
+        } else if (id == "cc_screenshot") {
+            openCapture(ECaptureStartMode::Default);
+        } else if (id == "exp_net") { m_ccExpanded = (m_ccExpanded == "net" ? "" : "net"); if (!m_ccExpanded.empty()) g_sysState.triggerPoll(); }
+        else if (id == "exp_bt") { m_ccExpanded = (m_ccExpanded == "bt" ? "" : "bt"); if (!m_ccExpanded.empty()) g_sysState.triggerPoll(); }
+        else if (id == "exp_sound") { m_ccExpanded = (m_ccExpanded == "sound" ? "" : "sound"); if (!m_ccExpanded.empty()) g_sysState.triggerPoll(); }
         else if (id == "exp_display") { m_ccExpanded = (m_ccExpanded == "display" ? "" : "display"); }
-        else if (id.rfind("cc_sink:", 0) == 0) {
+        else if (id == "cc_mute") {
+            CSystemState::spawnDetached("wpctl set-mute @DEFAULT_AUDIO_SINK@ toggle");
+            g_sysState.triggerPoll();
+        } else if (id.rfind("cc_sink:", 0) == 0) {
             size_t idx = std::stoul(id.substr(8));
             auto s = g_sysState.snapshot();
             if (idx < s.audioSinks.size()) {
-                std::string sn = s.audioSinks[idx].name;
-                CSystemState::spawnDetached("pactl set-default-sink '" + sn + "'; for i in $(pactl list short sink-inputs | awk '{print $1}'); do pactl move-sink-input \"$i\" '" + sn + "'; done");
-                g_sysState.triggerPoll();
+                g_sysState.setDefaultSink(s.audioSinks[idx].name);
             }
         } else if (id.rfind("cc_src:", 0) == 0) {
             size_t idx = std::stoul(id.substr(7));
             auto s = g_sysState.snapshot();
             if (idx < s.audioSources.size()) {
-                CSystemState::spawnDetached("pactl set-default-source '" + s.audioSources[idx].name + "'");
-                g_sysState.triggerPoll();
+                g_sysState.setDefaultSource(s.audioSources[idx].name);
             }
         } else if (id.rfind("cc_bt:", 0) == 0) {
             size_t idx = std::stoul(id.substr(6));
@@ -2105,10 +2457,10 @@ void CShellOverlay::onMouseButton(Event::SCallbackInfo& info, IPointer::SButtonE
             std::string mname = "eDP-1";
             if (mon) mname = mon->m_name;
             CSystemState::spawnDetached("hyprctl keyword monitor \"" + mname + ",preferred,auto," + id.substr(9) + "\"");
-        } else if (id == "open_net") { closePopups(); m_settings.openTab(0); }
-        else if (id == "open_bt") { closePopups(); m_settings.openTab(1); }
-        else if (id == "open_sound") { closePopups(); m_settings.openTab(2); }
-        else if (id == "open_disp") { closePopups(); m_settings.openTab(3); }
+        } else if (id == "open_net") { closePopups(); m_settings.openTab(TAB_WIFI); }
+        else if (id == "open_bt") { closePopups(); m_settings.openTab(TAB_BLUETOOTH); }
+        else if (id == "open_sound") { closePopups(); m_settings.openTab(TAB_SOUND); }
+        else if (id == "open_disp") { closePopups(); m_settings.openTab(TAB_DISPLAYS); }
         else if (id == "dark") {
             m_cfg.darkMode = !m_cfg.darkMode;
             m_cfg.save();

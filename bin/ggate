@@ -263,6 +263,21 @@ case "${1:-status}" in
         hyprctl dispatch 'function() if hl.plugin.goldengate then hl.plugin.goldengate.colorpicker() end end' >/dev/null 2>&1 || \
             hyprctl dispatch goldengate:colorpicker >/dev/null 2>&1
         ;;
+    volume)
+        arg="${2:-up}"
+        hyprctl dispatch goldengate:volume "$arg" >/dev/null 2>&1 || \
+            hyprctl dispatch "function() if hl.plugin.goldengate then hl.plugin.goldengate.volume('$arg') end end"
+        ;;
+    brightness)
+        arg="${2:-up}"
+        hyprctl dispatch goldengate:brightness "$arg" >/dev/null 2>&1 || \
+            hyprctl dispatch "function() if hl.plugin.goldengate then hl.plugin.goldengate.brightness('$arg') end end"
+        ;;
+    osd)
+        arg="${*:2}"
+        hyprctl dispatch goldengate:osd "$arg" >/dev/null 2>&1 || \
+            hyprctl dispatch "function() if hl.plugin.goldengate then hl.plugin.goldengate.osd('$arg') end end"
+        ;;
     status)
         if hyprctl plugin list 2>/dev/null | grep -q goldengate; then
             info "goldengate: loaded"
@@ -274,7 +289,7 @@ case "${1:-status}" in
         exec "$HOME/.local/share/hyprland-ggate/uninstall.sh" "${@:2}"
         ;;
     *)
-        echo "usage: ggate {on|off|reload|settings|notifications|widgets|lock|power|screenshot|record|recordly|colorpicker|status|uninstall}"
+        echo "usage: ggate {on|off|reload|settings|notifications|widgets|lock|power|screenshot|record|recordly|colorpicker|volume|brightness|osd|status|uninstall}"
         exit 1
         ;;
 esac

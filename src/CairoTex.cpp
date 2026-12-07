@@ -238,16 +238,33 @@ SGLTex CCairoTexCache::uploadCairo(cairo_surface_t* surf) {
     return {tex, w, h};
 }
 
-SGLTex CCairoTexCache::getText(const std::string& text, const std::string& fontDesc, float r, float g, float b, float a, bool shadow) {
-    const std::string key = "txt:" + text + "|" + fontDesc + "|" + std::to_string((int)(r * 255)) + "," + std::to_string((int)(g * 255)) + "," + std::to_string((int)(b * 255)) + "," + std::to_string((int)(a * 255)) + "|" + (shadow ? "s" : "n");
+SGLTex CCairoTexCache::getText(const std::string& text, const std::string& fontDesc, float r, float g, float b, float a, bool shadow, int maxW, int maxLines) {
+    std::string key = "txt:" + text + "|" + fontDesc + "|" + std::to_string((int)(r * 255)) + "," + std::to_string((int)(g * 255)) + "," + std::to_string((int)(b * 255)) + "," + std::to_string((int)(a * 255)) + "|" + (shadow ? "s" : "n");
+    if (maxW > 0) key += "|w" + std::to_string(maxW) + "l" + std::to_string(maxLines);
     if (auto it = m_cache.find(key); it != m_cache.end()) return it->second;
+
+    const int pad = shadow ? 3 : 1;
+    auto configureLayout = [&](PangoLayout* layout, PangoFontDescription* desc) {
+        pango_layout_set_font_description(layout, desc);
+        pango_layout_set_text(layout, text.c_str(), -1);
+        if (maxW > 0) {
+            int innerW = std::max(8, maxW - pad * 2);
+            pango_layout_set_width(layout, innerW * PANGO_SCALE);
+            pango_layout_set_ellipsize(layout, PANGO_ELLIPSIZE_END);
+            if (maxLines > 1) {
+                pango_layout_set_wrap(layout, PANGO_WRAP_WORD_CHAR);
+                pango_layout_set_height(layout, -maxLines);
+            } else {
+                pango_layout_set_single_paragraph_mode(layout, TRUE);
+            }
+        }
+    };
 
     cairo_surface_t* tmp = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, 1, 1);
     cairo_t* crTmp = cairo_create(tmp);
     PangoLayout* layout = pango_cairo_create_layout(crTmp);
     PangoFontDescription* desc = pango_font_description_from_string(fontDesc.c_str());
-    pango_layout_set_font_description(layout, desc);
-    pango_layout_set_text(layout, text.c_str(), -1);
+    configureLayout(layout, desc);
     int tw = 0, th = 0;
     pango_layout_get_pixel_size(layout, &tw, &th);
     pango_font_description_free(desc);
@@ -255,15 +272,13 @@ SGLTex CCairoTexCache::getText(const std::string& text, const std::string& fontD
     cairo_destroy(crTmp);
     cairo_surface_destroy(tmp);
 
-    const int pad = shadow ? 3 : 1;
     const int cw = std::max(1, tw + pad * 2);
     const int ch = std::max(1, th + pad * 2);
     cairo_surface_t* surf = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, cw, ch);
     cairo_t* cr = cairo_create(surf);
     layout = pango_cairo_create_layout(cr);
     desc = pango_font_description_from_string(fontDesc.c_str());
-    pango_layout_set_font_description(layout, desc);
-    pango_layout_set_text(layout, text.c_str(), -1);
+    configureLayout(layout, desc);
 
     if (shadow) {
         cairo_move_to(cr, pad, pad + 1.0);
@@ -1130,4 +1145,625 @@ SGLTex CCairoTexCache::getTrafficLightBlurred(int kind, bool focused, bool hover
     SGLTex tex = uploadRgba(rgba.data(), tw, tw);
     m_cache[key] = tex;
     return tex;
+}
+
+namespace {
+void drawCCGlyphPath(cairo_t* cr, int kind, double s) {
+    const double c = s * 0.5;
+    cairo_set_line_cap(cr, CAIRO_LINE_CAP_ROUND);
+    cairo_set_line_join(cr, CAIRO_LINE_JOIN_ROUND);
+    cairo_set_line_width(cr, std::max(1.2, s * 0.085));
+
+    switch (kind) {
+        case 0: // wifi
+            for (int i = 0; i < 3; ++i) {
+                double r = s * (0.18 + i * 0.13);
+                cairo_arc(cr, c, s * 0.72, r, -M_PI * 0.78, -M_PI * 0.22);
+                cairo_stroke(cr);
+            }
+            cairo_arc(cr, c, s * 0.76, s * 0.06, 0, 2 * M_PI);
+            cairo_fill(cr);
+            break;
+        case 1: // bluetooth
+            cairo_move_to(cr, c - s * 0.16, s * 0.34);
+            cairo_line_to(cr, c + s * 0.18, s * 0.64);
+            cairo_line_to(cr, c, s * 0.80);
+            cairo_line_to(cr, c, s * 0.20);
+            cairo_line_to(cr, c + s * 0.18, s * 0.36);
+            cairo_line_to(cr, c - s * 0.16, s * 0.66);
+            cairo_stroke(cr);
+            break;
+        case 2: // airplane
+            cairo_move_to(cr, s * 0.20, s * 0.52);
+            cairo_line_to(cr, s * 0.80, s * 0.52);
+            cairo_move_to(cr, s * 0.45, s * 0.20);
+            cairo_line_to(cr, s * 0.60, s * 0.52);
+            cairo_line_to(cr, s * 0.45, s * 0.84);
+            cairo_move_to(cr, s * 0.22, s * 0.38);
+            cairo_line_to(cr, s * 0.28, s * 0.52);
+            cairo_line_to(cr, s * 0.22, s * 0.66);
+            cairo_stroke(cr);
+            break;
+        case 3: // moon / focus
+            cairo_arc(cr, c, c, s * 0.28, -M_PI * 0.35, M_PI * 0.85);
+            cairo_arc_negative(cr, c + s * 0.14, c - s * 0.10, s * 0.24, M_PI * 0.75, -M_PI * 0.25);
+            cairo_close_path(cr);
+            cairo_fill(cr);
+            break;
+        case 4: // gamepad
+            cairo_new_sub_path(cr);
+            cairo_arc(cr, s * 0.33, s * 0.54, s * 0.16, M_PI * 0.5, M_PI * 1.5);
+            cairo_arc(cr, s * 0.67, s * 0.54, s * 0.16, -M_PI * 0.5, M_PI * 0.5);
+            cairo_close_path(cr);
+            cairo_stroke(cr);
+            cairo_move_to(cr, s * 0.30, s * 0.54); cairo_line_to(cr, s * 0.40, s * 0.54);
+            cairo_move_to(cr, s * 0.35, s * 0.49); cairo_line_to(cr, s * 0.35, s * 0.59);
+            cairo_stroke(cr);
+            cairo_arc(cr, s * 0.64, s * 0.50, s * 0.03, 0, 2 * M_PI); cairo_fill(cr);
+            cairo_arc(cr, s * 0.71, s * 0.57, s * 0.03, 0, 2 * M_PI); cairo_fill(cr);
+            break;
+        case 5: // record
+            cairo_arc(cr, c, c, s * 0.30, 0, 2 * M_PI);
+            cairo_stroke(cr);
+            cairo_arc(cr, c, c, s * 0.15, 0, 2 * M_PI);
+            cairo_fill(cr);
+            break;
+        case 6: // stoprec
+            cairo_rectangle(cr, s * 0.30, s * 0.30, s * 0.40, s * 0.40);
+            cairo_fill(cr);
+            break;
+        case 7: // nightshift / sunset
+            cairo_arc(cr, c, s * 0.64, s * 0.18, M_PI, 2 * M_PI);
+            cairo_stroke(cr);
+            cairo_move_to(cr, s * 0.18, s * 0.68); cairo_line_to(cr, s * 0.82, s * 0.68);
+            cairo_move_to(cr, c, s * 0.24); cairo_line_to(cr, c, s * 0.36);
+            cairo_move_to(cr, s * 0.28, s * 0.36); cairo_line_to(cr, s * 0.36, s * 0.44);
+            cairo_move_to(cr, s * 0.72, s * 0.36); cairo_line_to(cr, s * 0.64, s * 0.44);
+            cairo_stroke(cr);
+            break;
+        case 8: // coffee / keepawake
+            cairo_rectangle(cr, s * 0.26, s * 0.42, s * 0.36, s * 0.32);
+            cairo_stroke(cr);
+            cairo_arc(cr, s * 0.62, s * 0.55, s * 0.10, -M_PI * 0.5, M_PI * 0.5);
+            cairo_stroke(cr);
+            cairo_move_to(cr, s * 0.36, s * 0.26); cairo_line_to(cr, s * 0.36, s * 0.34);
+            cairo_move_to(cr, s * 0.50, s * 0.24); cairo_line_to(cr, s * 0.50, s * 0.34);
+            cairo_stroke(cr);
+            break;
+        case 9: // contrast / darkmode
+            cairo_arc(cr, c, c, s * 0.28, 0, 2 * M_PI);
+            cairo_stroke(cr);
+            cairo_arc(cr, c, c, s * 0.28, -M_PI * 0.5, M_PI * 0.5);
+            cairo_close_path(cr);
+            cairo_fill(cr);
+            break;
+        case 10: // musicnote
+            cairo_move_to(cr, s * 0.38, s * 0.66);
+            cairo_line_to(cr, s * 0.38, s * 0.26);
+            cairo_line_to(cr, s * 0.70, s * 0.20);
+            cairo_line_to(cr, s * 0.70, s * 0.60);
+            cairo_stroke(cr);
+            cairo_arc(cr, s * 0.32, s * 0.68, s * 0.08, 0, 2 * M_PI); cairo_fill(cr);
+            cairo_arc(cr, s * 0.64, s * 0.62, s * 0.08, 0, 2 * M_PI); cairo_fill(cr);
+            break;
+        case 11: case 12: case 13: // speaker low / high / mute
+            cairo_move_to(cr, s * 0.22, s * 0.42);
+            cairo_line_to(cr, s * 0.34, s * 0.42);
+            cairo_line_to(cr, s * 0.48, s * 0.28);
+            cairo_line_to(cr, s * 0.48, s * 0.72);
+            cairo_line_to(cr, s * 0.34, s * 0.58);
+            cairo_line_to(cr, s * 0.22, s * 0.58);
+            cairo_close_path(cr);
+            cairo_fill(cr);
+            if (kind == 11) {
+                cairo_arc(cr, s * 0.52, c, s * 0.14, -0.7, 0.7);
+                cairo_stroke(cr);
+            } else if (kind == 12) {
+                cairo_arc(cr, s * 0.50, c, s * 0.14, -0.7, 0.7); cairo_stroke(cr);
+                cairo_arc(cr, s * 0.52, c, s * 0.26, -0.75, 0.75); cairo_stroke(cr);
+            } else {
+                cairo_move_to(cr, s * 0.58, s * 0.40); cairo_line_to(cr, s * 0.76, s * 0.60);
+                cairo_move_to(cr, s * 0.76, s * 0.40); cairo_line_to(cr, s * 0.58, s * 0.60);
+                cairo_stroke(cr);
+            }
+            break;
+        case 14: case 15: // sun low / high
+            cairo_arc(cr, c, c, s * (kind == 14 ? 0.16 : 0.19), 0, 2 * M_PI);
+            cairo_fill(cr);
+            for (int i = 0; i < 8; ++i) {
+                double a = i * (M_PI / 4.0);
+                double r1 = s * (kind == 14 ? 0.24 : 0.27);
+                double r2 = s * (kind == 14 ? 0.31 : 0.37);
+                cairo_move_to(cr, c + std::cos(a) * r1, c + std::sin(a) * r1);
+                cairo_line_to(cr, c + std::cos(a) * r2, c + std::sin(a) * r2);
+            }
+            cairo_stroke(cr);
+            break;
+        case 16: // back chevron
+            cairo_move_to(cr, s * 0.62, s * 0.24);
+            cairo_line_to(cr, s * 0.36, c);
+            cairo_line_to(cr, s * 0.62, s * 0.76);
+            cairo_stroke(cr);
+            break;
+        case 17: // lyrics bubble
+            cairo_new_sub_path(cr);
+            cairo_arc(cr, s * 0.34, s * 0.38, s * 0.14, M_PI, 1.5 * M_PI);
+            cairo_arc(cr, s * 0.66, s * 0.38, s * 0.14, -0.5 * M_PI, 0);
+            cairo_arc(cr, s * 0.66, s * 0.54, s * 0.14, 0, 0.5 * M_PI);
+            cairo_line_to(cr, s * 0.44, s * 0.68);
+            cairo_line_to(cr, s * 0.32, s * 0.80);
+            cairo_line_to(cr, s * 0.34, s * 0.68);
+            cairo_arc(cr, s * 0.34, s * 0.54, s * 0.14, 0.5 * M_PI, M_PI);
+            cairo_close_path(cr);
+            cairo_stroke(cr);
+            cairo_move_to(cr, s * 0.34, s * 0.42); cairo_line_to(cr, s * 0.66, s * 0.42);
+            cairo_move_to(cr, s * 0.34, s * 0.54); cairo_line_to(cr, s * 0.56, s * 0.54);
+            cairo_stroke(cr);
+            break;
+        case 18: // shuffle
+            cairo_move_to(cr, s * 0.20, s * 0.34); cairo_line_to(cr, s * 0.42, s * 0.34); cairo_line_to(cr, s * 0.58, s * 0.66); cairo_line_to(cr, s * 0.78, s * 0.66);
+            cairo_move_to(cr, s * 0.20, s * 0.66); cairo_line_to(cr, s * 0.42, s * 0.66); cairo_line_to(cr, s * 0.58, s * 0.34); cairo_line_to(cr, s * 0.78, s * 0.34);
+            cairo_move_to(cr, s * 0.70, s * 0.26); cairo_line_to(cr, s * 0.80, s * 0.34); cairo_line_to(cr, s * 0.70, s * 0.42);
+            cairo_move_to(cr, s * 0.70, s * 0.58); cairo_line_to(cr, s * 0.80, s * 0.66); cairo_line_to(cr, s * 0.70, s * 0.74);
+            cairo_stroke(cr);
+            break;
+        case 19: case 20: // repeat / repeat1
+            cairo_move_to(cr, s * 0.22, s * 0.42); cairo_line_to(cr, s * 0.22, s * 0.32); cairo_line_to(cr, s * 0.76, s * 0.32);
+            cairo_move_to(cr, s * 0.68, s * 0.24); cairo_line_to(cr, s * 0.78, s * 0.32); cairo_line_to(cr, s * 0.68, s * 0.40);
+            cairo_move_to(cr, s * 0.78, s * 0.58); cairo_line_to(cr, s * 0.78, s * 0.68); cairo_line_to(cr, s * 0.24, s * 0.68);
+            cairo_move_to(cr, s * 0.32, s * 0.60); cairo_line_to(cr, s * 0.22, s * 0.68); cairo_line_to(cr, s * 0.32, s * 0.76);
+            cairo_stroke(cr);
+            if (kind == 20) {
+                cairo_arc(cr, c, c, s * 0.07, 0, 2 * M_PI);
+                cairo_fill(cr);
+            }
+            break;
+        case 21: // prev
+            cairo_move_to(cr, s * 0.50, s * 0.28); cairo_line_to(cr, s * 0.24, c); cairo_line_to(cr, s * 0.50, s * 0.72); cairo_close_path(cr); cairo_fill(cr);
+            cairo_move_to(cr, s * 0.76, s * 0.28); cairo_line_to(cr, s * 0.50, c); cairo_line_to(cr, s * 0.76, s * 0.72); cairo_close_path(cr); cairo_fill(cr);
+            break;
+        case 22: // play
+            cairo_move_to(cr, s * 0.32, s * 0.24); cairo_line_to(cr, s * 0.76, c); cairo_line_to(cr, s * 0.32, s * 0.76); cairo_close_path(cr); cairo_fill(cr);
+            break;
+        case 23: // pause
+            cairo_rectangle(cr, s * 0.28, s * 0.24, s * 0.14, s * 0.52);
+            cairo_rectangle(cr, s * 0.58, s * 0.24, s * 0.14, s * 0.52);
+            cairo_fill(cr);
+            break;
+        case 24: // next
+            cairo_move_to(cr, s * 0.24, s * 0.28); cairo_line_to(cr, s * 0.50, c); cairo_line_to(cr, s * 0.24, s * 0.72); cairo_close_path(cr); cairo_fill(cr);
+            cairo_move_to(cr, s * 0.50, s * 0.28); cairo_line_to(cr, s * 0.76, c); cairo_line_to(cr, s * 0.50, s * 0.72); cairo_close_path(cr); cairo_fill(cr);
+            break;
+        case 25: // close x
+            cairo_move_to(cr, s * 0.28, s * 0.28); cairo_line_to(cr, s * 0.72, s * 0.72);
+            cairo_move_to(cr, s * 0.72, s * 0.28); cairo_line_to(cr, s * 0.28, s * 0.72);
+            cairo_stroke(cr);
+            break;
+        case 26: // plus
+            cairo_move_to(cr, c, s * 0.26); cairo_line_to(cr, c, s * 0.74);
+            cairo_move_to(cr, s * 0.26, c); cairo_line_to(cr, s * 0.74, c);
+            cairo_stroke(cr);
+            break;
+        case 27: // minus
+            cairo_move_to(cr, s * 0.26, c); cairo_line_to(cr, s * 0.74, c);
+            cairo_stroke(cr);
+            break;
+        case 28: // bell
+            cairo_arc(cr, c, s * 0.46, s * 0.18, M_PI, 2 * M_PI);
+            cairo_line_to(cr, s * 0.74, s * 0.64);
+            cairo_line_to(cr, s * 0.26, s * 0.64);
+            cairo_close_path(cr);
+            cairo_fill(cr);
+            cairo_arc(cr, c, s * 0.72, s * 0.06, 0, 2 * M_PI);
+            cairo_fill(cr);
+            break;
+        case 29: // ethernet
+            cairo_rectangle(cr, s * 0.24, s * 0.24, s * 0.52, s * 0.52);
+            cairo_stroke(cr);
+            cairo_move_to(cr, s * 0.38, s * 0.24); cairo_line_to(cr, s * 0.38, s * 0.42);
+            cairo_move_to(cr, c, s * 0.24); cairo_line_to(cr, c, s * 0.42);
+            cairo_move_to(cr, s * 0.62, s * 0.24); cairo_line_to(cr, s * 0.62, s * 0.42);
+            cairo_stroke(cr);
+            break;
+        case 30: // bolt / battery
+            cairo_move_to(cr, s * 0.54, s * 0.18);
+            cairo_line_to(cr, s * 0.30, s * 0.54);
+            cairo_line_to(cr, s * 0.48, s * 0.54);
+            cairo_line_to(cr, s * 0.44, s * 0.82);
+            cairo_line_to(cr, s * 0.70, s * 0.46);
+            cairo_line_to(cr, s * 0.52, s * 0.46);
+            cairo_close_path(cr);
+            cairo_fill(cr);
+            break;
+        case 31: // dock
+            cairo_rectangle(cr, s * 0.20, s * 0.24, s * 0.60, s * 0.52);
+            cairo_stroke(cr);
+            cairo_rectangle(cr, s * 0.28, s * 0.58, s * 0.44, s * 0.10);
+            cairo_fill(cr);
+            break;
+        case 32: // menubar
+            cairo_rectangle(cr, s * 0.20, s * 0.24, s * 0.60, s * 0.52);
+            cairo_stroke(cr);
+            cairo_rectangle(cr, s * 0.20, s * 0.24, s * 0.60, s * 0.14);
+            cairo_fill(cr);
+            break;
+        case 33: // widgets
+            cairo_rectangle(cr, s * 0.22, s * 0.22, s * 0.22, s * 0.22);
+            cairo_rectangle(cr, s * 0.56, s * 0.22, s * 0.22, s * 0.22);
+            cairo_rectangle(cr, s * 0.22, s * 0.56, s * 0.56, s * 0.22);
+            cairo_fill(cr);
+            break;
+        case 34: // lock
+            cairo_arc(cr, c, s * 0.38, s * 0.14, M_PI, 2 * M_PI);
+            cairo_stroke(cr);
+            cairo_rectangle(cr, s * 0.28, s * 0.42, s * 0.44, s * 0.34);
+            cairo_fill(cr);
+            break;
+        case 35: // user
+            cairo_arc(cr, c, s * 0.36, s * 0.14, 0, 2 * M_PI);
+            cairo_fill(cr);
+            cairo_arc(cr, c, s * 0.78, s * 0.26, M_PI, 2 * M_PI);
+            cairo_fill(cr);
+            break;
+        case 36: // keyboard
+            cairo_rectangle(cr, s * 0.18, s * 0.32, s * 0.64, s * 0.36);
+            cairo_stroke(cr);
+            cairo_move_to(cr, s * 0.32, s * 0.58); cairo_line_to(cr, s * 0.68, s * 0.58);
+            cairo_stroke(cr);
+            break;
+        case 37: // mouse
+            cairo_arc(cr, c, s * 0.42, s * 0.20, M_PI, 2 * M_PI);
+            cairo_arc(cr, c, s * 0.58, s * 0.20, 0, M_PI);
+            cairo_close_path(cr);
+            cairo_stroke(cr);
+            cairo_move_to(cr, c, s * 0.26); cairo_line_to(cr, c, s * 0.42);
+            cairo_stroke(cr);
+            break;
+        case 38: // trackpad
+            cairo_rectangle(cr, s * 0.20, s * 0.26, s * 0.60, s * 0.48);
+            cairo_stroke(cr);
+            cairo_move_to(cr, s * 0.20, s * 0.60); cairo_line_to(cr, s * 0.80, s * 0.60);
+            cairo_stroke(cr);
+            break;
+        case 39: // apps
+            for (int r = 0; r < 2; ++r)
+                for (int col = 0; col < 2; ++col)
+                    cairo_rectangle(cr, s * (0.24 + col * 0.30), s * (0.24 + r * 0.30), s * 0.22, s * 0.22);
+            cairo_fill(cr);
+            break;
+        case 40: // info / about
+            cairo_arc(cr, c, c, s * 0.30, 0, 2 * M_PI);
+            cairo_stroke(cr);
+            cairo_arc(cr, c, s * 0.34, s * 0.04, 0, 2 * M_PI);
+            cairo_fill(cr);
+            cairo_move_to(cr, c, s * 0.45); cairo_line_to(cr, c, s * 0.66);
+            cairo_stroke(cr);
+            break;
+        case 41: // wallpaper
+            cairo_rectangle(cr, s * 0.20, s * 0.26, s * 0.60, s * 0.48);
+            cairo_stroke(cr);
+            cairo_move_to(cr, s * 0.22, s * 0.68);
+            cairo_line_to(cr, s * 0.42, s * 0.48);
+            cairo_line_to(cr, s * 0.58, s * 0.60);
+            cairo_line_to(cr, s * 0.70, s * 0.44);
+            cairo_line_to(cr, s * 0.78, s * 0.68);
+            cairo_stroke(cr);
+            break;
+        case 42: // sliders / general
+            cairo_move_to(cr, s * 0.22, s * 0.36); cairo_line_to(cr, s * 0.78, s * 0.36);
+            cairo_move_to(cr, s * 0.22, s * 0.64); cairo_line_to(cr, s * 0.78, s * 0.64);
+            cairo_stroke(cr);
+            cairo_arc(cr, s * 0.38, s * 0.36, s * 0.08, 0, 2 * M_PI); cairo_fill(cr);
+            cairo_arc(cr, s * 0.62, s * 0.64, s * 0.08, 0, 2 * M_PI); cairo_fill(cr);
+            break;
+        case 43: // search
+            cairo_arc(cr, s * 0.44, s * 0.44, s * 0.20, 0, 2 * M_PI);
+            cairo_move_to(cr, s * 0.58, s * 0.58); cairo_line_to(cr, s * 0.76, s * 0.76);
+            cairo_stroke(cr);
+            break;
+        case 44: // screenshot
+            cairo_rectangle(cr, s * 0.20, s * 0.26, s * 0.60, s * 0.48);
+            cairo_stroke(cr);
+            cairo_arc(cr, c, c, s * 0.12, 0, 2 * M_PI);
+            cairo_stroke(cr);
+            break;
+        case 45: // output-audio
+            cairo_arc(cr, c, c, s * 0.12, 0, 2 * M_PI); cairo_fill(cr);
+            cairo_arc(cr, c, c, s * 0.24, -M_PI * 0.35, M_PI * 0.35); cairo_stroke(cr);
+            cairo_arc(cr, c, c, s * 0.24, M_PI * 0.65, M_PI * 1.35); cairo_stroke(cr);
+            break;
+        case 46: // forward chevron
+            cairo_move_to(cr, s * 0.38, s * 0.24);
+            cairo_line_to(cr, s * 0.64, c);
+            cairo_line_to(cr, s * 0.38, s * 0.76);
+            cairo_stroke(cr);
+            break;
+        case 47: // mic
+        case 48: // mic muted
+            cairo_new_sub_path(cr);
+            cairo_arc(cr, c, s * 0.34, s * 0.12, M_PI, 2 * M_PI);
+            cairo_line_to(cr, c + s * 0.12, s * 0.48);
+            cairo_arc(cr, c, s * 0.48, s * 0.12, 0, M_PI);
+            cairo_close_path(cr);
+            cairo_fill(cr);
+            cairo_arc(cr, c, s * 0.48, s * 0.22, 0.15, M_PI - 0.15);
+            cairo_stroke(cr);
+            cairo_move_to(cr, c, s * 0.70); cairo_line_to(cr, c, s * 0.82);
+            cairo_move_to(cr, s * 0.34, s * 0.82); cairo_line_to(cr, s * 0.66, s * 0.82);
+            cairo_stroke(cr);
+            if (kind == 48) {
+                cairo_move_to(cr, s * 0.22, s * 0.22); cairo_line_to(cr, s * 0.78, s * 0.78);
+                cairo_stroke(cr);
+            }
+            break;
+        case 49: // caps lock
+            cairo_move_to(cr, c, s * 0.18);
+            cairo_line_to(cr, s * 0.76, s * 0.46);
+            cairo_line_to(cr, s * 0.60, s * 0.46);
+            cairo_line_to(cr, s * 0.60, s * 0.66);
+            cairo_line_to(cr, s * 0.40, s * 0.66);
+            cairo_line_to(cr, s * 0.40, s * 0.46);
+            cairo_line_to(cr, s * 0.24, s * 0.46);
+            cairo_close_path(cr);
+            cairo_stroke(cr);
+            cairo_rectangle(cr, s * 0.38, s * 0.74, s * 0.24, s * 0.08);
+            cairo_fill(cr);
+            break;
+        default:
+            cairo_arc(cr, c, c, s * 0.24, 0, 2 * M_PI);
+            cairo_fill(cr);
+            break;
+    }
+}
+} // namespace
+
+SGLTex CCairoTexCache::getCCGlyph(int kind, int size, float r, float g, float b, float a) {
+    const std::string key = "ccg:" + std::to_string(kind) + "|" + std::to_string(size) + "|" +
+                            std::to_string((int)(r * 255)) + "," + std::to_string((int)(g * 255)) + "," +
+                            std::to_string((int)(b * 255)) + "," + std::to_string((int)(a * 255));
+    if (auto it = m_cache.find(key); it != m_cache.end()) return it->second;
+
+    cairo_surface_t* surf = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, size, size);
+    cairo_t* cr = cairo_create(surf);
+    cairo_set_source_rgba(cr, r, g, b, a);
+    drawCCGlyphPath(cr, kind, static_cast<double>(size));
+    cairo_destroy(cr);
+
+    SGLTex tex = uploadCairo(surf);
+    cairo_surface_destroy(surf);
+    if (m_cache.size() > 2000) clear();
+    m_cache[key] = tex;
+    return tex;
+}
+
+SGLTex CCairoTexCache::getWeatherIcon(int wmoCode, bool isDay, int size) {
+    int bucket = 0; // 0=clear, 1=partly, 2=cloud, 3=rain, 4=snow, 5=storm
+    if (wmoCode == 0) bucket = 0;
+    else if (wmoCode <= 2) bucket = 1;
+    else if (wmoCode <= 48) bucket = 2;
+    else if (wmoCode <= 67 || (wmoCode >= 80 && wmoCode <= 82)) bucket = 3;
+    else if (wmoCode <= 77 || wmoCode == 85 || wmoCode == 86) bucket = 4;
+    else bucket = 5;
+
+    const std::string key = "wico:" + std::to_string(bucket) + "|" + (isDay ? "d" : "n") + "|" + std::to_string(size);
+    if (auto it = m_cache.find(key); it != m_cache.end()) return it->second;
+
+    cairo_surface_t* surf = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, size, size);
+    cairo_t* cr = cairo_create(surf);
+    const double s = static_cast<double>(size);
+    const double c = s * 0.5;
+
+    auto drawSun = [&](double cx, double cy, double r) {
+        cairo_set_source_rgba(cr, 1.0, 0.80, 0.14, 1.0);
+        cairo_arc(cr, cx, cy, r, 0, 2 * M_PI);
+        cairo_fill(cr);
+        cairo_set_line_width(cr, std::max(1.2, s * 0.06));
+        cairo_set_line_cap(cr, CAIRO_LINE_CAP_ROUND);
+        for (int i = 0; i < 8; ++i) {
+            double a = i * (M_PI / 4.0);
+            cairo_move_to(cr, cx + std::cos(a) * r * 1.35, cy + std::sin(a) * r * 1.35);
+            cairo_line_to(cr, cx + std::cos(a) * r * 1.75, cy + std::sin(a) * r * 1.75);
+        }
+        cairo_stroke(cr);
+    };
+
+    auto drawMoon = [&](double cx, double cy, double r) {
+        cairo_set_source_rgba(cr, 0.90, 0.93, 1.0, 0.95);
+        cairo_arc(cr, cx, cy, r, -M_PI * 0.35, M_PI * 0.85);
+        cairo_arc_negative(cr, cx + r * 0.45, cy - r * 0.35, r * 0.82, M_PI * 0.75, -M_PI * 0.25);
+        cairo_close_path(cr);
+        cairo_fill(cr);
+    };
+
+    auto drawCloud = [&](double cx, double cy, double w) {
+        cairo_set_source_rgba(cr, 0.95, 0.97, 1.0, 0.96);
+        cairo_arc(cr, cx - w * 0.20, cy + w * 0.05, w * 0.22, 0, 2 * M_PI);
+        cairo_arc(cr, cx + w * 0.04, cy - w * 0.08, w * 0.26, 0, 2 * M_PI);
+        cairo_arc(cr, cx + w * 0.26, cy + w * 0.06, w * 0.20, 0, 2 * M_PI);
+        cairo_rectangle(cr, cx - w * 0.22, cy + w * 0.04, w * 0.48, w * 0.23);
+        cairo_fill(cr);
+    };
+
+    if (bucket == 0) {
+        if (isDay) drawSun(c, c, s * 0.22);
+        else drawMoon(c, c, s * 0.28);
+    } else if (bucket == 1) {
+        if (isDay) drawSun(s * 0.38, s * 0.38, s * 0.16);
+        else drawMoon(s * 0.38, s * 0.38, s * 0.18);
+        drawCloud(s * 0.56, s * 0.56, s * 0.62);
+    } else if (bucket == 2) {
+        drawCloud(c, s * 0.50, s * 0.68);
+    } else if (bucket == 3) {
+        drawCloud(c, s * 0.40, s * 0.64);
+        cairo_set_source_rgba(cr, 0.38, 0.72, 1.0, 0.95);
+        cairo_set_line_width(cr, std::max(1.2, s * 0.07));
+        cairo_set_line_cap(cr, CAIRO_LINE_CAP_ROUND);
+        for (int i = -1; i <= 1; ++i) {
+            double rx = c + i * s * 0.16;
+            cairo_move_to(cr, rx, s * 0.66);
+            cairo_line_to(cr, rx - s * 0.05, s * 0.82);
+        }
+        cairo_stroke(cr);
+    } else if (bucket == 4) {
+        drawCloud(c, s * 0.40, s * 0.64);
+        cairo_set_source_rgba(cr, 0.88, 0.95, 1.0, 0.95);
+        for (int i = -1; i <= 1; ++i) {
+            cairo_arc(cr, c + i * s * 0.16, s * 0.74, s * 0.045, 0, 2 * M_PI);
+        }
+        cairo_fill(cr);
+    } else {
+        drawCloud(c, s * 0.38, s * 0.64);
+        cairo_set_source_rgba(cr, 1.0, 0.84, 0.18, 0.98);
+        cairo_move_to(cr, s * 0.52, s * 0.56);
+        cairo_line_to(cr, s * 0.40, s * 0.72);
+        cairo_line_to(cr, s * 0.50, s * 0.72);
+        cairo_line_to(cr, s * 0.44, s * 0.88);
+        cairo_line_to(cr, s * 0.62, s * 0.68);
+        cairo_line_to(cr, s * 0.52, s * 0.68);
+        cairo_close_path(cr);
+        cairo_fill(cr);
+    }
+
+    cairo_destroy(cr);
+    SGLTex tex = uploadCairo(surf);
+    cairo_surface_destroy(surf);
+    if (m_cache.size() > 2000) clear();
+    m_cache[key] = tex;
+    return tex;
+}
+
+SGLTex CCairoTexCache::getClockTickRing(int w, int h, float radius, int activeSec, bool dark) {
+    activeSec = ((activeSec % 60) + 60) % 60;
+    const std::string key = "clkring:" + std::to_string(w) + "x" + std::to_string(h) + "|" + std::to_string(activeSec) + "|" + (dark ? "d" : "l");
+    if (auto it = m_cache.find(key); it != m_cache.end()) return it->second;
+
+    cairo_surface_t* surf = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, w, h);
+    cairo_t* cr = cairo_create(surf);
+    const double cx = w * 0.5, cy = h * 0.5;
+    const double hx = w * 0.5 - 8.0, hy = h * 0.5 - 8.0;
+    cairo_set_line_cap(cr, CAIRO_LINE_CAP_ROUND);
+    for (int i = 0; i < 60; ++i) {
+        double a = -M_PI * 0.5 + i * (2.0 * M_PI / 60.0);
+        double ca = std::cos(a), sa = std::sin(a);
+        double t = std::min(hx / std::max(0.001, std::abs(ca)), hy / std::max(0.001, std::abs(sa)));
+        double ox = cx + ca * t, oy = cy + sa * t;
+        double len = (i % 5 == 0) ? 5.0 : 3.0;
+        double ix = ox - ca * len, iy = oy - sa * len;
+        bool isAct = (i == activeSec);
+        if (isAct) {
+            cairo_set_source_rgba(cr, 1.0, 0.27, 0.23, 0.96);
+            cairo_set_line_width(cr, 2.0);
+        } else {
+            double col = dark ? 1.0 : 0.08;
+            cairo_set_source_rgba(cr, col, col, col, (i % 5 == 0) ? 0.38 : 0.18);
+            cairo_set_line_width(cr, 1.2);
+        }
+        cairo_move_to(cr, ix, iy);
+        cairo_line_to(cr, ox, oy);
+        cairo_stroke(cr);
+    }
+    cairo_destroy(cr);
+
+    SGLTex tex = uploadCairo(surf);
+    cairo_surface_destroy(surf);
+    if (m_cache.size() > 2000) clear();
+    m_cache[key] = tex;
+    return tex;
+}
+
+SGLTex CCairoTexCache::getGradientCard(int w, int h, float radius, float r0, float g0, float b0, float r1, float g1, float b1, float a, float borderA) {
+    const std::string key = "gcard:" + std::to_string(w) + "x" + std::to_string(h) + "|" + std::to_string((int)radius) + "|" +
+                            std::to_string((int)(r0 * 255)) + "," + std::to_string((int)(g0 * 255)) + "," + std::to_string((int)(b0 * 255)) + "|" +
+                            std::to_string((int)(r1 * 255)) + "," + std::to_string((int)(g1 * 255)) + "," + std::to_string((int)(b1 * 255)) + "|" +
+                            std::to_string((int)(a * 255));
+    if (auto it = m_cache.find(key); it != m_cache.end()) return it->second;
+
+    cairo_surface_t* surf = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, w, h);
+    cairo_t* cr = cairo_create(surf);
+    double rad = std::min<double>(radius, std::min(w, h) * 0.5);
+    cairo_new_sub_path(cr);
+    cairo_arc(cr, w - rad, rad, rad, -M_PI_2, 0);
+    cairo_arc(cr, w - rad, h - rad, rad, 0, M_PI_2);
+    cairo_arc(cr, rad, h - rad, rad, M_PI_2, M_PI);
+    cairo_arc(cr, rad, rad, rad, M_PI, 3 * M_PI_2);
+    cairo_close_path(cr);
+
+    cairo_pattern_t* pat = cairo_pattern_create_linear(0, 0, 0, h);
+    cairo_pattern_add_color_stop_rgba(pat, 0.0, r0, g0, b0, a);
+    cairo_pattern_add_color_stop_rgba(pat, 1.0, r1, g1, b1, a);
+    cairo_set_source(cr, pat);
+    if (borderA > 0.01f) {
+        cairo_fill_preserve(cr);
+        cairo_set_source_rgba(cr, 1.0, 1.0, 1.0, borderA);
+        cairo_set_line_width(cr, 1.2);
+        cairo_stroke(cr);
+    } else {
+        cairo_fill(cr);
+    }
+    cairo_pattern_destroy(pat);
+    cairo_destroy(cr);
+
+    SGLTex tex = uploadCairo(surf);
+    cairo_surface_destroy(surf);
+    if (m_cache.size() > 2000) clear();
+    m_cache[key] = tex;
+    return tex;
+}
+
+SGLTex CCairoTexCache::getSquircleIcon(int glyphKind, int size, float r1, float g1, float b1, float r2, float g2, float b2) {
+    const std::string key = "sqico:" + std::to_string(glyphKind) + "|" + std::to_string(size) + "|" +
+                            std::to_string((int)(r1 * 255)) + "," + std::to_string((int)(g1 * 255)) + "," + std::to_string((int)(b1 * 255));
+    if (auto it = m_cache.find(key); it != m_cache.end()) return it->second;
+
+    cairo_surface_t* surf = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, size, size);
+    cairo_t* cr = cairo_create(surf);
+    double rad = size * 0.24;
+    cairo_new_sub_path(cr);
+    cairo_arc(cr, size - rad, rad, rad, -M_PI_2, 0);
+    cairo_arc(cr, size - rad, size - rad, rad, 0, M_PI_2);
+    cairo_arc(cr, rad, size - rad, rad, M_PI_2, M_PI);
+    cairo_arc(cr, rad, rad, rad, M_PI, 3 * M_PI_2);
+    cairo_close_path(cr);
+
+    cairo_pattern_t* pat = cairo_pattern_create_linear(0, 0, 0, size);
+    cairo_pattern_add_color_stop_rgba(pat, 0.0, r1, g1, b1, 1.0);
+    cairo_pattern_add_color_stop_rgba(pat, 1.0, r2, g2, b2, 1.0);
+    cairo_set_source(cr, pat);
+    cairo_fill(cr);
+    cairo_pattern_destroy(pat);
+
+    cairo_save(cr);
+    cairo_translate(cr, size * 0.15, size * 0.15);
+    cairo_set_source_rgba(cr, 1.0, 1.0, 1.0, 0.98);
+    drawCCGlyphPath(cr, glyphKind, size * 0.70);
+    cairo_restore(cr);
+    cairo_destroy(cr);
+
+    SGLTex tex = uploadCairo(surf);
+    cairo_surface_destroy(surf);
+    if (m_cache.size() > 2000) clear();
+    m_cache[key] = tex;
+    return tex;
+}
+
+bool CCairoTexCache::extractImageDominantColor(const std::string& path, float& outR, float& outG, float& outB) {
+    int w = 0, h = 0;
+    std::vector<uint8_t> rgba;
+    if (!decodeImagePremul(path, w, h, rgba) || w <= 0 || h <= 0) return false;
+    double sumR = 0, sumG = 0, sumB = 0, sumW = 0;
+    int step = std::max(1, (w * h) / 400);
+    for (int i = 0; i < w * h; i += step) {
+        const uint8_t* p = &rgba[static_cast<size_t>(i) * 4];
+        if (p[3] < 32) continue;
+        float r = p[0] / 255.0f, g = p[1] / 255.0f, b = p[2] / 255.0f;
+        float mx = std::max({r, g, b}), mn = std::min({r, g, b});
+        float sat = (mx > 0.001f) ? (mx - mn) / mx : 0.f;
+        double wt = 0.15 + sat * 2.5;
+        sumR += r * wt; sumG += g * wt; sumB += b * wt; sumW += wt;
+    }
+    if (sumW <= 0.01) return false;
+    outR = static_cast<float>(sumR / sumW);
+    outG = static_cast<float>(sumG / sumW);
+    outB = static_cast<float>(sumB / sumW);
+    return true;
 }

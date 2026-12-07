@@ -45,6 +45,7 @@ class CLiquidGlassEngine {
 
     // Captures current bound framebuffer into dedicated m_frozenTex (and optional CPU RGBA8 buffer).
     bool captureFrozenFrame(GLuint curFB, int fbW, int fbH, std::vector<uint8_t>* outRgba = nullptr);
+    bool readFrozenRegion(int x, int y, int w, int h, std::vector<uint8_t>& outRgba);
     GLuint frozenTex() const { return m_frozenTex; }
 
     // Captures downsampled 64x36 luminance grid from srcFB via double-buffered PBO.
@@ -68,6 +69,8 @@ class CLiquidGlassEngine {
     void drawGlassCard(const SGlassParams& p, int fbW, int fbH);
 
     // Draws a premultiplied RGBA texture quad at (x, y, w, h) in top-left origin.
+    void setQuadBlur(float blurPx) { m_quadBlur = blurPx > 0.0f ? blurPx : 0.0f; }
+    float quadBlur() const { return m_quadBlur; }
     void drawTextureQuad(GLuint texID, float x, float y, float w, float h, int fbW, int fbH, float alpha = 1.0f, float darkInk = 0.0f);
     void drawTextureQuadUV(GLuint texID, float x, float y, float w, float h, float u0, float v0, float u1, float v1, int fbW, int fbH, float alpha = 1.0f);
     void drawSolidRect(float x, float y, float w, float h, float r, float g, float b, float a, int fbW, int fbH);
@@ -113,6 +116,9 @@ class CLiquidGlassEngine {
     GLint m_qTex = -1;
     GLint m_qAlpha = -1;
     GLint m_qDarkInk = -1;
+    GLint m_qBlur = -1;
+    GLint m_qTexel = -1;
+    float m_quadBlur = 0.0f;
 
     static constexpr int kLumaW = 64;
     static constexpr int kLumaH = 36;

@@ -13,6 +13,7 @@
 #include <fstream>
 #include <sstream>
 #include <thread>
+#include <unistd.h>
 #include <xkbcommon/xkbcommon-keysyms.h>
 
 namespace {
@@ -22,19 +23,22 @@ float easeOutCubic(float t) {
 }
 
 bool writePngRgba(const std::string& path, const uint8_t* rgba, int w, int h) {
-    FILE* fp = std::fopen(path.c_str(), "wb");
+    const std::string tmpPath = path + ".part";
+    FILE* fp = std::fopen(tmpPath.c_str(), "wb");
     if (!fp) return false;
     png_structp png = png_create_write_struct(PNG_LIBPNG_VER_STRING, nullptr, nullptr, nullptr);
-    if (!png) { std::fclose(fp); return false; }
+    if (!png) { std::fclose(fp); std::remove(tmpPath.c_str()); return false; }
     png_infop info = png_create_info_struct(png);
     if (!info || setjmp(png_jmpbuf(png))) {
         png_destroy_write_struct(&png, info ? &info : nullptr);
         std::fclose(fp);
+        std::remove(tmpPath.c_str());
         return false;
     }
     png_init_io(png, fp);
     png_set_IHDR(png, info, static_cast<png_uint_32>(w), static_cast<png_uint_32>(h),
                  8, PNG_COLOR_TYPE_RGBA, PNG_INTERLACE_NONE, PNG_COMPRESSION_TYPE_DEFAULT, PNG_FILTER_TYPE_DEFAULT);
+    png_set_compression_level(png, 1);
     png_write_info(png, info);
     std::vector<png_bytep> rows(static_cast<size_t>(h));
     for (int y = 0; y < h; ++y) {
@@ -44,6 +48,10 @@ bool writePngRgba(const std::string& path, const uint8_t* rgba, int w, int h) {
     png_write_end(png, nullptr);
     png_destroy_write_struct(&png, &info);
     std::fclose(fp);
+    if (std::rename(tmpPath.c_str(), path.c_str()) != 0) {
+        std::remove(tmpPath.c_str());
+        return false;
+    }
     return true;
 }
 
@@ -174,6 +182,9 @@ void CCaptureOverlay::open(ECaptureStartMode mode, int fbW, int fbH, float scale
     }
 
     m_pendingFreeze = !m_isVideoMode;
+    m_pendingColorPixels = false;
+    m_pendingCrop = {};
+    std::vector<uint8_t>().swap(m_frozenRgba);
     m_freezeSaved.store(false);
     m_open = true;
 }
@@ -181,30 +192,65 @@ void CCaptureOverlay::open(ECaptureStartMode mode, int fbW, int fbH, float scale
 void CCaptureOverlay::close() {
     m_open = false;
     m_pendingFreeze = false;
+    m_pendingColorPixels = false;
     m_isSelecting = false;
     m_isColorPicker = false;
     m_showBackendMenu = false;
     m_showMicMenu = false;
     m_scanningQr = false;
     m_showQrPopup = false;
+    std::vector<uint8_t>().swap(m_frozenRgba);
 }
 
-void CCaptureOverlay::onFreezeCaptured(GLuint frozenTex, int fbW, int fbH, std::vector<uint8_t>&& rgba) {
+void CCaptureOverlay::onFreezeCaptured(GLuint frozenTex, int fbW, int fbH) {
     m_pendingFreeze = false;
     m_frozenTex = frozenTex;
     m_fbW = fbW;
     m_fbH = fbH;
-    m_frozenRgba = std::move(rgba);
-    m_freezePath = CSystemState::homeDir() + "/.cache/goldengate/screenshot/freeze.png";
-    m_freezeSaved.store(false);
+    if (m_isColorPicker && frozenTex != 0) {
+        m_pendingColorPixels = true;
+    }
+}
 
-    auto copyPtr = std::make_shared<std::vector<uint8_t>>(m_frozenRgba);
-    std::string out = m_freezePath;
-    std::thread([this, copyPtr, out, fbW, fbH]() {
-        if (writePngRgba(out, copyPtr->data(), fbW, fbH)) {
-            m_freezeSaved.store(true);
-        }
-    }).detach();
+void CCaptureOverlay::onColorPixelsCaptured(std::vector<uint8_t>&& rgba) {
+    m_pendingColorPixels = false;
+    m_frozenRgba = std::move(rgba);
+}
+
+void CCaptureOverlay::processPendingCrop(CLiquidGlassEngine& engine) {
+    if (!m_pendingCrop.active) return;
+    SPendingCrop job = std::move(m_pendingCrop);
+    m_pendingCrop = {};
+
+    std::vector<uint8_t> rgba;
+    if (engine.readFrozenRegion(job.x, job.y, job.w, job.h, rgba)) {
+        static std::atomic<uint64_t> s_seq{0};
+        uint64_t seq = s_seq.fetch_add(1, std::memory_order_relaxed);
+        const std::string runDir = CSystemState::homeDir() + "/.cache/goldengate/screenshot";
+        std::error_code ec;
+        std::filesystem::create_directories(runDir, ec);
+        const std::string readyPath = runDir + "/crop_" + std::to_string(getpid()) + "_" + std::to_string(seq) + ".png";
+        const std::string binPath = CSystemState::homeDir() + "/.local/bin/goldengate-capture";
+
+        auto copyPtr = std::make_shared<std::vector<uint8_t>>(std::move(rgba));
+        std::thread([copyPtr, readyPath, binPath, job]() {
+            if (!writePngRgba(readyPath, copyPtr->data(), job.w, job.h)) return;
+            std::string cmd = binPath + " --ready-img '" + readyPath + "'";
+            if (job.kind == 1) cmd += " --edit";
+            else if (job.kind == 2) cmd += " --scan-qr --out '" + job.qrOutPath + "'";
+            else if (job.kind == 3) cmd += " --ocr";
+            CSystemState::spawnDetached(cmd);
+        }).detach();
+        return;
+    }
+
+    // Fallback if frozen framebuffer is unavailable
+    std::string geom = std::to_string(job.x) + "," + std::to_string(job.y) + " " + std::to_string(job.w) + "x" + std::to_string(job.h);
+    std::string cmd = CSystemState::homeDir() + "/.local/bin/goldengate-capture --geometry '" + geom + "'";
+    if (job.kind == 1) cmd += " --edit";
+    else if (job.kind == 2) cmd += " --scan-qr --out '" + job.qrOutPath + "'";
+    else if (job.kind == 3) cmd += " --ocr";
+    CSystemState::spawnDetached(cmd);
 }
 
 void CCaptureOverlay::tick(float dt) {
@@ -325,13 +371,14 @@ void CCaptureOverlay::draw(const SShellConfig& cfg, const SSystemSnapshot& snap,
         gp.frost = cfg.glassFrost * scale; gp.rim = cfg.glassRim; gp.saturation = cfg.glassSaturation;
         gp.glassPad = 8.f * scale; gp.shadowAmt = cfg.glassShadow; gp.opacity = ease;
         g_glassEngine.drawGlassCard(gp, fbW, fbH);
+        const float cpInk = g_glassEngine.adaptiveInk("cap_picker", rx, ry, pw, ph, fbW, fbH, gp.tintColor, cfg.glassTint);
 
         SGLTex sw = g_texCache.getSolidPill(26, 26, 7.f, m_copiedFlashT > 0.f ? 0.22f : r / 255.f, m_copiedFlashT > 0.f ? 0.78f : g / 255.f, m_copiedFlashT > 0.f ? 0.42f : b / 255.f, 1.f, 0.3f);
         if (sw.id) g_glassEngine.drawTextureQuad(sw.id, rx + 10.f * scale, ry + 10.f * scale, 26.f * scale, 26.f * scale, fbW, fbH, ease);
-        SGLTex pTxt = g_texCache.getText(m_copiedFlashT > 0.f ? ("Copied " + m_copiedLabel) : primary, "SF Pro Text Bold 10", 1, 1, 1, 0.96f, false);
-        SGLTex sTxt = g_texCache.getText(std::string(secondary) + " · " + std::to_string(px) + "," + std::to_string(py), "SF Pro Text 8", 1, 1, 1, 0.68f, false);
-        if (pTxt.id) g_glassEngine.drawTextureQuad(pTxt.id, rx + 44.f * scale, ry + 9.f * scale, std::min(pw - 54.f * scale, (float)pTxt.w), (float)pTxt.h, fbW, fbH, ease);
-        if (sTxt.id) g_glassEngine.drawTextureQuad(sTxt.id, rx + 44.f * scale, ry + 26.f * scale, std::min(pw - 54.f * scale, (float)sTxt.w), (float)sTxt.h, fbW, fbH, ease);
+        SGLTex pTxt = g_texCache.getText(m_copiedFlashT > 0.f ? ("Copied " + m_copiedLabel) : primary, "SF Pro Text Bold 10", 1, 1, 1, 0.96f, false, static_cast<int>(pw - 54.f * scale), 1);
+        SGLTex sTxt = g_texCache.getText(std::string(secondary) + " · " + std::to_string(px) + "," + std::to_string(py), "SF Pro Text 8", 1, 1, 1, 0.68f, false, static_cast<int>(pw - 54.f * scale), 1);
+        if (pTxt.id) g_glassEngine.drawTextureQuad(pTxt.id, rx + 44.f * scale, ry + 9.f * scale, (float)pTxt.w, (float)pTxt.h, fbW, fbH, ease, cpInk);
+        if (sTxt.id) g_glassEngine.drawTextureQuad(sTxt.id, rx + 44.f * scale, ry + 26.f * scale, (float)sTxt.w, (float)sTxt.h, fbW, fbH, ease, cpInk);
 
         const char* fmts[3] = {"HEX", "RGB", "HSL"};
         const float fw = (pw - 20.f * scale) / 3.f;
@@ -342,7 +389,7 @@ void CCaptureOverlay::draw(const SShellConfig& cfg, const SSystemSnapshot& snap,
                 if (fb.id) g_glassEngine.drawTextureQuad(fb.id, fx, fy, fw, 24.f * scale, fbW, fbH, ease);
             }
             SGLTex ft = g_texCache.getText(fmts[i], "SF Pro Text Bold 8", 1, 1, 1, m_colorFormat == i ? 1.f : 0.72f, false);
-            if (ft.id) g_glassEngine.drawTextureQuad(ft.id, fx + (fw - ft.w) * 0.5f, fy + (24.f * scale - ft.h) * 0.5f, (float)ft.w, (float)ft.h, fbW, fbH, ease);
+            if (ft.id) g_glassEngine.drawTextureQuad(ft.id, fx + (fw - ft.w) * 0.5f, fy + (24.f * scale - ft.h) * 0.5f, (float)ft.w, (float)ft.h, fbW, fbH, ease, m_colorFormat == i ? 0.0f : cpInk);
             m_hits.push_back({fx, fy, fw, 24.f * scale, 20, i});
         }
         return;
@@ -409,9 +456,10 @@ void CCaptureOverlay::draw(const SShellConfig& cfg, const SSystemSnapshot& snap,
             gp.frost = cfg.glassFrost * scale; gp.rim = cfg.glassRim; gp.saturation = cfg.glassSaturation;
             gp.glassPad = 8.f * scale; gp.shadowAmt = cfg.glassShadow; gp.opacity = ease;
             g_glassEngine.drawGlassCard(gp, fbW, fbH);
+            const float qrInk = g_glassEngine.adaptiveInk("cap_qr_" + std::to_string(i), px, py, pw, ph, fbW, fbH, gp.tintColor, cfg.glassTint);
 
-            SGLTex qt = g_texCache.getText(q.text, "SF Pro Text Medium 10", 1, q.success ? 1.f : 0.45f, q.success ? 1.f : 0.45f, 0.96f, false);
-            if (qt.id) g_glassEngine.drawTextureQuad(qt.id, px + 14.f * scale, py + (ph - qt.h) * 0.5f, std::min(pw - 110.f * scale, (float)qt.w), (float)qt.h, fbW, fbH, ease);
+            SGLTex qt = g_texCache.getText(q.text, "SF Pro Text Medium 10", 1, q.success ? 1.f : 0.45f, q.success ? 1.f : 0.45f, 0.96f, false, static_cast<int>(pw - 110.f * scale), 1);
+            if (qt.id) g_glassEngine.drawTextureQuad(qt.id, px + 14.f * scale, py + (ph - qt.h) * 0.5f, (float)qt.w, (float)qt.h, fbW, fbH, ease, q.success ? qrInk : 0.0f);
 
             float bx = px + pw - 38.f * scale;
             SGLTex clBg = g_texCache.getSolidPill(28, 28, 8.f, 0.92f, 0.28f, 0.30f, 0.90f);
@@ -424,15 +472,15 @@ void CCaptureOverlay::draw(const SShellConfig& cfg, const SSystemSnapshot& snap,
                 bx -= 34.f * scale;
                 SGLTex cpBg = g_texCache.getSolidPill(28, 28, 8.f, 1, 1, 1, 0.16f);
                 SGLTex cpIco = g_texCache.getCaptureToolIcon(16, 14);
-                if (cpBg.id) g_glassEngine.drawTextureQuad(cpBg.id, bx, py + 10.f * scale, 28.f * scale, 28.f * scale, fbW, fbH, ease);
-                if (cpIco.id) g_glassEngine.drawTextureQuad(cpIco.id, bx + 7.f * scale, py + 17.f * scale, 14.f * scale, 14.f * scale, fbW, fbH, ease);
+                if (cpBg.id) g_glassEngine.drawTextureQuad(cpBg.id, bx, py + 10.f * scale, 28.f * scale, 28.f * scale, fbW, fbH, ease, qrInk);
+                if (cpIco.id) g_glassEngine.drawTextureQuad(cpIco.id, bx + 7.f * scale, py + 17.f * scale, 14.f * scale, 14.f * scale, fbW, fbH, ease, qrInk);
                 m_hits.push_back({bx, py + 10.f * scale, 28.f * scale, 28.f * scale, 17, static_cast<int>(i)});
 
                 if (q.text.rfind("http://", 0) == 0 || q.text.rfind("https://", 0) == 0) {
                     bx -= 34.f * scale;
                     SGLTex lkIco = g_texCache.getCaptureToolIcon(17, 14);
-                    if (cpBg.id) g_glassEngine.drawTextureQuad(cpBg.id, bx, py + 10.f * scale, 28.f * scale, 28.f * scale, fbW, fbH, ease);
-                    if (lkIco.id) g_glassEngine.drawTextureQuad(lkIco.id, bx + 7.f * scale, py + 17.f * scale, 14.f * scale, 14.f * scale, fbW, fbH, ease);
+                    if (cpBg.id) g_glassEngine.drawTextureQuad(cpBg.id, bx, py + 10.f * scale, 28.f * scale, 28.f * scale, fbW, fbH, ease, qrInk);
+                    if (lkIco.id) g_glassEngine.drawTextureQuad(lkIco.id, bx + 7.f * scale, py + 17.f * scale, 14.f * scale, 14.f * scale, fbW, fbH, ease, qrInk);
                     m_hits.push_back({bx, py + 10.f * scale, 28.f * scale, 28.f * scale, 18, static_cast<int>(i)});
                 }
             }
@@ -468,19 +516,20 @@ void CCaptureOverlay::draw(const SShellConfig& cfg, const SSystemSnapshot& snap,
     tgp.frost = cfg.glassFrost * scale; tgp.rim = cfg.glassRim; tgp.saturation = cfg.glassSaturation;
     tgp.glassPad = 10.f * scale; tgp.shadowAmt = cfg.glassShadow; tgp.opacity = ease;
     g_glassEngine.drawGlassCard(tgp, fbW, fbH);
+    const float tbInk = g_glassEngine.adaptiveInk("cap_toolbar", tbX, tbY, tbW, tbH, fbW, fbH, tgp.tintColor, cfg.glassTint);
 
     float cx = tbX + 12.f * scale;
     const float r1y = tbY + 12.f * scale;
 
     // [Photo | Video] Switch
     SGLTex swBg = g_texCache.getSolidPill(static_cast<int>(104.f * scale), static_cast<int>(btnS), 10.f * scale, 1, 1, 1, 0.12f);
-    if (swBg.id) g_glassEngine.drawTextureQuad(swBg.id, cx, r1y, 104.f * scale, btnS, fbW, fbH, ease);
+    if (swBg.id) g_glassEngine.drawTextureQuad(swBg.id, cx, r1y, 104.f * scale, btnS, fbW, fbH, ease, tbInk);
     SGLTex swAct = g_texCache.getSolidPill(static_cast<int>(50.f * scale), static_cast<int>(btnS - 4.f * scale), 8.f * scale,
         m_isVideoMode ? 0.92f : 0.04f, m_isVideoMode ? 0.26f : 0.52f, m_isVideoMode ? 0.30f : 1.0f, 0.94f);
     if (swAct.id) g_glassEngine.drawTextureQuad(swAct.id, cx + (m_isVideoMode ? 52.f * scale : 2.f * scale), r1y + 2.f * scale, 50.f * scale, btnS - 4.f * scale, fbW, fbH, ease);
     SGLTex phIco = g_texCache.getCaptureToolIcon(0, 18), vdIco = g_texCache.getCaptureToolIcon(1, 18);
-    if (phIco.id) g_glassEngine.drawTextureQuad(phIco.id, cx + 16.f * scale, r1y + 9.f * scale, 18.f * scale, 18.f * scale, fbW, fbH, ease);
-    if (vdIco.id) g_glassEngine.drawTextureQuad(vdIco.id, cx + 68.f * scale, r1y + 9.f * scale, 18.f * scale, 18.f * scale, fbW, fbH, ease);
+    if (phIco.id) g_glassEngine.drawTextureQuad(phIco.id, cx + 16.f * scale, r1y + 9.f * scale, 18.f * scale, 18.f * scale, fbW, fbH, ease, m_isVideoMode ? tbInk : 0.0f);
+    if (vdIco.id) g_glassEngine.drawTextureQuad(vdIco.id, cx + 68.f * scale, r1y + 9.f * scale, 18.f * scale, 18.f * scale, fbW, fbH, ease, m_isVideoMode ? 0.0f : tbInk);
     m_hits.push_back({cx, r1y, 52.f * scale, btnS, 0, 0});
     m_hits.push_back({cx + 52.f * scale, r1y, 52.f * scale, btnS, 1, 0});
     cx += 104.f * scale + gap;
@@ -490,8 +539,9 @@ void CCaptureOverlay::draw(const SShellConfig& cfg, const SSystemSnapshot& snap,
             danger ? 0.92f : (active ? 0.04f : 1.f), danger ? 0.26f : (active ? 0.52f : 1.f), danger ? 0.30f : 1.f,
             danger ? 0.92f : (active ? 0.85f : 0.14f));
         SGLTex ico = g_texCache.getCaptureToolIcon(iconKind, 18);
-        if (bg.id) g_glassEngine.drawTextureQuad(bg.id, cx, r1y, btnS, btnS, fbW, fbH, ease);
-        if (ico.id) g_glassEngine.drawTextureQuad(ico.id, cx + 9.f * scale, r1y + 9.f * scale, 18.f * scale, 18.f * scale, fbW, fbH, ease);
+        const float btnInk = (danger || active) ? 0.0f : tbInk;
+        if (bg.id) g_glassEngine.drawTextureQuad(bg.id, cx, r1y, btnS, btnS, fbW, fbH, ease, btnInk);
+        if (ico.id) g_glassEngine.drawTextureQuad(ico.id, cx + 9.f * scale, r1y + 9.f * scale, 18.f * scale, 18.f * scale, fbW, fbH, ease, btnInk);
         m_hits.push_back({cx, r1y, btnS, btnS, hitKind, 0});
         cx += btnS + gap;
     };
@@ -508,9 +558,9 @@ void CCaptureOverlay::draw(const SShellConfig& cfg, const SSystemSnapshot& snap,
         const float bw = 144.f * scale;
         SGLTex bBg = g_texCache.getSolidPill(static_cast<int>(bw), static_cast<int>(btnS), 10.f * scale, 1, 1, 1, m_showBackendMenu ? 0.24f : 0.14f);
         const char* bName = (m_videoBackend == "wf-recorder") ? "WF-Recorder ⌄" : ((m_videoBackend == "recordly") ? "Recordly Studio ⌄" : "GPU Recorder ⌄");
-        SGLTex bTxt = g_texCache.getText(bName, "SF Pro Text Bold 9", 1, 1, 1, 0.95f, false);
-        if (bBg.id) g_glassEngine.drawTextureQuad(bBg.id, cx, r1y, bw, btnS, fbW, fbH, ease);
-        if (bTxt.id) g_glassEngine.drawTextureQuad(bTxt.id, cx + (bw - std::min(bw - 12.f * scale, (float)bTxt.w)) * 0.5f, r1y + (btnS - bTxt.h) * 0.5f, std::min(bw - 12.f * scale, (float)bTxt.w), (float)bTxt.h, fbW, fbH, ease);
+        SGLTex bTxt = g_texCache.getText(bName, "SF Pro Text Bold 9", 1, 1, 1, 0.95f, false, static_cast<int>(bw - 12.f * scale), 1);
+        if (bBg.id) g_glassEngine.drawTextureQuad(bBg.id, cx, r1y, bw, btnS, fbW, fbH, ease, tbInk);
+        if (bTxt.id) g_glassEngine.drawTextureQuad(bTxt.id, cx + (bw - (float)bTxt.w) * 0.5f, r1y + (btnS - bTxt.h) * 0.5f, (float)bTxt.w, (float)bTxt.h, fbW, fbH, ease, tbInk);
         m_hits.push_back({cx, r1y, bw, btnS, 9, 0});
         if (m_showBackendMenu) {
             const char* opts[3] = {"GPU Recorder (60fps)", "WF-Recorder (Region)", "Recordly Studio"};
@@ -532,7 +582,7 @@ void CCaptureOverlay::draw(const SShellConfig& cfg, const SSystemSnapshot& snap,
             float sx = cx - gap, sw = 112.f * scale;
             SGLTex tr = g_texCache.getSolidPill(static_cast<int>(sw), 6, 3.f, 1, 1, 1, 0.20f);
             SGLTex fg = g_texCache.getSolidPill(static_cast<int>(std::max(6.f, sw * m_deskVol)), 6, 3.f, 0.04f, 0.52f, 1.f, 0.95f);
-            if (tr.id) g_glassEngine.drawTextureQuad(tr.id, sx, r1y + 15.f * scale, sw, 6.f * scale, fbW, fbH, ease);
+            if (tr.id) g_glassEngine.drawTextureQuad(tr.id, sx, r1y + 15.f * scale, sw, 6.f * scale, fbW, fbH, ease, tbInk);
             if (fg.id) g_glassEngine.drawTextureQuad(fg.id, sx, r1y + 15.f * scale, std::max(6.f, sw * m_deskVol), 6.f * scale, fbW, fbH, ease);
             m_hits.push_back({sx, r1y, sw, btnS, 15, 0});
             cx += sw + gap;
@@ -544,15 +594,15 @@ void CCaptureOverlay::draw(const SShellConfig& cfg, const SSystemSnapshot& snap,
             float sx = cx - gap, sw = 112.f * scale;
             SGLTex tr = g_texCache.getSolidPill(static_cast<int>(sw), 6, 3.f, 1, 1, 1, 0.20f);
             SGLTex fg = g_texCache.getSolidPill(static_cast<int>(std::max(6.f, sw * m_micVol)), 6, 3.f, 0.04f, 0.52f, 1.f, 0.95f);
-            if (tr.id) g_glassEngine.drawTextureQuad(tr.id, sx, r1y + 15.f * scale, sw, 6.f * scale, fbW, fbH, ease);
+            if (tr.id) g_glassEngine.drawTextureQuad(tr.id, sx, r1y + 15.f * scale, sw, 6.f * scale, fbW, fbH, ease, tbInk);
             if (fg.id) g_glassEngine.drawTextureQuad(fg.id, sx, r1y + 15.f * scale, std::max(6.f, sw * m_micVol), 6.f * scale, fbW, fbH, ease);
             m_hits.push_back({sx, r1y, sw, btnS, 16, 0});
             cx += sw + gap;
         }
         SGLTex mdBg = g_texCache.getSolidPill(26, static_cast<int>(btnS), 8.f * scale, 1, 1, 1, 0.14f);
         SGLTex mdTxt = g_texCache.getText("⌄", "SF Pro Text Bold 10", 1, 1, 1, 0.90f, false);
-        if (mdBg.id) g_glassEngine.drawTextureQuad(mdBg.id, cx - gap + 2.f * scale, r1y, 26.f * scale, btnS, fbW, fbH, ease);
-        if (mdTxt.id) g_glassEngine.drawTextureQuad(mdTxt.id, cx - gap + 9.f * scale, r1y + 9.f * scale, (float)mdTxt.w, (float)mdTxt.h, fbW, fbH, ease);
+        if (mdBg.id) g_glassEngine.drawTextureQuad(mdBg.id, cx - gap + 2.f * scale, r1y, 26.f * scale, btnS, fbW, fbH, ease, tbInk);
+        if (mdTxt.id) g_glassEngine.drawTextureQuad(mdTxt.id, cx - gap + 9.f * scale, r1y + 9.f * scale, (float)mdTxt.w, (float)mdTxt.h, fbW, fbH, ease, tbInk);
         m_hits.push_back({cx - gap + 2.f * scale, r1y, 26.f * scale, btnS, 12, 0});
         if (m_showMicMenu && !snap.audioSources.empty()) {
             size_t cnt = std::min<size_t>(5, snap.audioSources.size());
@@ -562,8 +612,8 @@ void CCaptureOverlay::draw(const SShellConfig& cfg, const SSystemSnapshot& snap,
             if (mBg.id) g_glassEngine.drawTextureQuad(mBg.id, cx - 80.f * scale, my, 240.f * scale, mh, fbW, fbH, ease);
             for (size_t i = 0; i < cnt; ++i) {
                 float oy = my + 6.f * scale + i * 28.f * scale;
-                SGLTex ot = g_texCache.getText(snap.audioSources[i].desc, "SF Pro Text Medium 9", 1, 1, 1, 0.94f, false);
-                if (ot.id) g_glassEngine.drawTextureQuad(ot.id, cx - 68.f * scale, oy + 6.f * scale, std::min(216.f * scale, (float)ot.w), (float)ot.h, fbW, fbH, ease);
+                SGLTex ot = g_texCache.getText(snap.audioSources[i].desc, "SF Pro Text Medium 9", 1, 1, 1, 0.94f, false, static_cast<int>(216.f * scale), 1);
+                if (ot.id) g_glassEngine.drawTextureQuad(ot.id, cx - 68.f * scale, oy + 6.f * scale, (float)ot.w, (float)ot.h, fbW, fbH, ease);
                 m_hits.push_back({cx - 80.f * scale, oy, 240.f * scale, 28.f * scale, 14, static_cast<int>(i)});
             }
         }
@@ -577,8 +627,10 @@ void CCaptureOverlay::draw(const SShellConfig& cfg, const SSystemSnapshot& snap,
     const float shS = 38.f * scale;
     const float shX = tbX + (tbW - shS) * 0.5f;
     const float shY = r2y + (42.f * scale - shS) * 0.5f;
-    g_glassEngine.drawSolidRect(tbX + 20.f * scale, shY + shS * 0.5f - 1.5f, (shX - tbX) - 34.f * scale, 3.f, 1, 1, 1, 0.14f * ease, fbW, fbH);
-    g_glassEngine.drawSolidRect(shX + shS + 14.f * scale, shY + shS * 0.5f - 1.5f, (tbX + tbW - 20.f * scale) - (shX + shS + 14.f * scale), 3.f, 1, 1, 1, 0.14f * ease, fbW, fbH);
+    const float lineC = 1.0f - tbInk;
+    const float lineA = (0.14f + 0.08f * tbInk) * ease;
+    g_glassEngine.drawSolidRect(tbX + 20.f * scale, shY + shS * 0.5f - 1.5f, (shX - tbX) - 34.f * scale, 3.f, lineC, lineC, lineC, lineA, fbW, fbH);
+    g_glassEngine.drawSolidRect(shX + shS + 14.f * scale, shY + shS * 0.5f - 1.5f, (tbX + tbW - 20.f * scale) - (shX + shS + 14.f * scale), 3.f, lineC, lineC, lineC, lineA, fbW, fbH);
 
     SGLTex shBtn = g_texCache.getSolidPill(static_cast<int>(shS), static_cast<int>(shS), shS * 0.5f,
         m_isVideoMode ? 0.95f : 0.04f, m_isVideoMode ? 0.25f : 0.52f, m_isVideoMode ? 0.28f : 1.0f, 0.98f, 0.35f);
@@ -708,7 +760,11 @@ bool CCaptureOverlay::onMouseButton(const SSystemSnapshot& snap, float mx, float
             if (k == 2) { executeCapture(true, false); return true; }
             if (k == 3) { performQrScan(); return true; }
             if (k == 4) { performOcr(); return true; }
-            if (k == 5) { m_isColorPicker = true; return true; }
+            if (k == 5) {
+                m_isColorPicker = true;
+                if (m_frozenRgba.empty() && m_frozenTex != 0) m_pendingColorPixels = true;
+                return true;
+            }
             if (k == 6) {
                 if (!m_isMaximized) {
                     m_preStartX = m_startX; m_preStartY = m_startY; m_preEndX = m_endX; m_preEndY = m_endY;
@@ -829,6 +885,7 @@ bool CCaptureOverlay::onKey(uint32_t xkbSym) {
     }
     if ((xkbSym == XKB_KEY_c || xkbSym == XKB_KEY_C) && !m_isVideoMode && !m_isColorPicker) {
         m_isColorPicker = true;
+        if (m_frozenRgba.empty() && m_frozenTex != 0) m_pendingColorPixels = true;
         return true;
     }
     return true;
@@ -866,9 +923,7 @@ void CCaptureOverlay::performQrScan() {
     m_qrResultPath = CSystemState::homeDir() + "/.cache/goldengate/screenshot/qr_result";
     std::error_code ec;
     std::filesystem::remove(m_qrResultPath, ec);
-    std::string crop = std::to_string(static_cast<int>(sx)) + "," + std::to_string(static_cast<int>(sy)) + "," + std::to_string(static_cast<int>(sw)) + "," + std::to_string(static_cast<int>(sh));
-    std::string cmd = CSystemState::homeDir() + "/.local/bin/goldengate-capture --scan-qr --source '" + m_freezePath + "' --crop '" + crop + "' --out '" + m_qrResultPath + "'";
-    CSystemState::spawnDetached(cmd);
+    m_pendingCrop = {true, static_cast<int>(sx), static_cast<int>(sy), std::max(1, static_cast<int>(sw)), std::max(1, static_cast<int>(sh)), 2, m_qrResultPath};
     m_scanningQr = true;
     m_qrPollTimer = 0.0f;
 }
@@ -876,17 +931,15 @@ void CCaptureOverlay::performQrScan() {
 void CCaptureOverlay::performOcr() {
     float sx = std::min(m_startX, m_endX), sy = std::min(m_startY, m_endY);
     float sw = std::abs(m_endX - m_startX), sh = std::abs(m_endY - m_startY);
-    std::string crop = std::to_string(static_cast<int>(sx)) + "," + std::to_string(static_cast<int>(sy)) + "," + std::to_string(static_cast<int>(sw)) + "," + std::to_string(static_cast<int>(sh));
-    std::string cmd = CSystemState::homeDir() + "/.local/bin/goldengate-capture --ocr --source '" + m_freezePath + "' --crop '" + crop + "'";
+    m_pendingCrop = {true, static_cast<int>(sx), static_cast<int>(sy), std::max(1, static_cast<int>(sw)), std::max(1, static_cast<int>(sh)), 3, ""};
     close();
-    CSystemState::spawnDetached(cmd);
 }
 
 void CCaptureOverlay::executeCapture(bool editMode, bool isRecord) {
     float sx = std::min(m_startX, m_endX), sy = std::min(m_startY, m_endY);
     float sw = std::abs(m_endX - m_startX), sh = std::abs(m_endY - m_startY);
-    std::string cmd = CSystemState::homeDir() + "/.local/bin/goldengate-capture";
     if (isRecord) {
+        std::string cmd = CSystemState::homeDir() + "/.local/bin/goldengate-capture";
         cmd += " --record --backend '" + m_videoBackend + "' --monitor '" + m_monName + "'";
         if (m_videoBackend == "wf-recorder" && sw > 10.f && sh > 10.f) {
             cmd += " --geometry '" + std::to_string(static_cast<int>(sx)) + "," + std::to_string(static_cast<int>(sy)) + " " + std::to_string(static_cast<int>(sw)) + "x" + std::to_string(static_cast<int>(sh)) + "'";
@@ -894,12 +947,11 @@ void CCaptureOverlay::executeCapture(bool editMode, bool isRecord) {
         cmd += " --desk-vol " + std::to_string(m_deskVol) + " --desk-mute " + (m_deskMute ? "true" : "false");
         cmd += " --mic-vol " + std::to_string(m_micVol) + " --mic-mute " + (m_micMute ? "true" : "false");
         if (!m_micDevice.empty()) cmd += " --mic-dev '" + m_micDevice + "'";
-    } else {
-        std::string crop = std::to_string(static_cast<int>(sx)) + "," + std::to_string(static_cast<int>(sy)) + "," + std::to_string(static_cast<int>(sw)) + "," + std::to_string(static_cast<int>(sh));
-        cmd += " --source '" + m_freezePath + "' --crop '" + crop + "'";
-        if (editMode) cmd += " --edit";
+        close();
+        CSystemState::spawnDetached(cmd);
+        g_sysState.triggerPoll();
+        return;
     }
+    m_pendingCrop = {true, static_cast<int>(sx), static_cast<int>(sy), std::max(1, static_cast<int>(sw)), std::max(1, static_cast<int>(sh)), editMode ? 1 : 0, ""};
     close();
-    CSystemState::spawnDetached(cmd);
-    if (isRecord) g_sysState.triggerPoll();
 }

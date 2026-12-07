@@ -53,6 +53,7 @@ add_library(goldengate SHARED
     src/LockScreen.cpp
     src/PowerMenu.cpp
     src/CaptureOverlay.cpp
+    src/OsdOverlay.cpp
     ${CMAKE_CURRENT_BINARY_DIR}/liquid_glass_shader.hpp
 )
 

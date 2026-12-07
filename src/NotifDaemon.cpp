@@ -40,17 +40,37 @@ int methodNotify(sd_bus_message* m, void* userdata, sd_bus_error*) {
     if (r < 0) return r;
     r = sd_bus_message_skip(m, "as");
     if (r < 0) return r;
-    r = sd_bus_message_skip(m, "a{sv}");
-    if (r < 0) return r;
+
+    uint8_t urgency = 1;
+    if (sd_bus_message_enter_container(m, 'a', "{sv}") >= 0) {
+        while (sd_bus_message_enter_container(m, 'e', "sv") > 0) {
+            const char* key = nullptr;
+            if (sd_bus_message_read(m, "s", &key) >= 0 && key && std::string(key) == "urgency") {
+                if (sd_bus_message_enter_container(m, 'v', "y") >= 0) {
+                    sd_bus_message_read(m, "y", &urgency);
+                    sd_bus_message_exit_container(m);
+                } else {
+                    sd_bus_message_skip(m, "v");
+                }
+            } else {
+                sd_bus_message_skip(m, "v");
+            }
+            sd_bus_message_exit_container(m);
+        }
+        sd_bus_message_exit_container(m);
+    }
+
     r = sd_bus_message_read(m, "i", &expireTimeout);
     if (r < 0) return r;
 
     uint32_t id = self->onNotify(
         appName ? appName : "Notification",
         replacesId,
+        appIcon ? appIcon : "",
         summary ? summary : "",
         body ? body : "",
-        expireTimeout
+        expireTimeout,
+        urgency
     );
     return sd_bus_reply_method_return(m, "u", id);
 }
@@ -112,16 +132,18 @@ void CNotifDaemon::busLoop() {
     sd_bus_unref(bus);
 }
 
-uint32_t CNotifDaemon::onNotify(const std::string& appName, uint32_t replacesId,
-                                const std::string& summary, const std::string& body, int32_t expireTimeout) {
+uint32_t CNotifDaemon::onNotify(const std::string& appName, uint32_t replacesId, const std::string& appIcon,
+                                const std::string& summary, const std::string& body, int32_t expireTimeout, uint8_t urgency) {
     std::time_t t = std::time(nullptr);
     std::tm tm{};
     localtime_r(&t, &tm);
     char tb[16];
     std::strftime(tb, sizeof(tb), "%H:%M", &tm);
 
-    int timeoutMs = (expireTimeout > 0) ? std::clamp(expireTimeout, 1500, 15000) : 5000;
+    int timeoutMs = (expireTimeout > 0) ? std::clamp(expireTimeout, 1500, 15000) : (urgency == 2 ? 10000 : 6000);
     bool dnd = m_dnd.load();
+    bool showToast = !dnd && m_showBanners.load();
+    std::string resolvedIcon = appIcon.empty() ? CSystemState::resolveAppIconPath(appName) : appIcon;
 
     uint32_t outId = 0;
     {
@@ -130,12 +152,14 @@ uint32_t CNotifDaemon::onNotify(const std::string& appName, uint32_t replacesId,
             for (auto& n : m_items) {
                 if (n.id == replacesId) {
                     n.appName = appName;
+                    n.appIcon = resolvedIcon;
                     n.summary = summary;
                     n.body = body;
                     n.timeStr = tb;
+                    n.urgency = urgency;
                     n.createdAt = std::chrono::steady_clock::now();
                     n.timeoutMs = timeoutMs;
-                    n.toastActive = !dnd;
+                    n.toastActive = showToast;
                     outId = n.id;
                     break;
                 }
@@ -146,19 +170,21 @@ uint32_t CNotifDaemon::onNotify(const std::string& appName, uint32_t replacesId,
             SNotification n;
             n.id = outId;
             n.appName = appName;
+            n.appIcon = resolvedIcon;
             n.summary = summary;
             n.body = body;
             n.timeStr = tb;
+            n.urgency = urgency;
             n.createdAt = std::chrono::steady_clock::now();
             n.timeoutMs = timeoutMs;
-            n.toastActive = !dnd;
+            n.toastActive = showToast;
             n.toastAnimT = 0.0f;
             m_items.insert(m_items.begin(), std::move(n));
             if (m_items.size() > 30) m_items.resize(30);
         }
     }
 
-    if (!dnd && m_sound.load()) {
+    if (showToast && m_sound.load()) {
         CSystemState::spawnDetached("pw-play \"${HOME}/.local/share/hyprland-ggate/sounds/notify.wav\" 2>/dev/null || pw-play /usr/share/sounds/freedesktop/stereo/message.oga 2>/dev/null");
     }
 
@@ -168,6 +194,10 @@ uint32_t CNotifDaemon::onNotify(const std::string& appName, uint32_t replacesId,
         });
     }
     return outId;
+}
+
+void CNotifDaemon::sendTestNotification() {
+    onNotify("GoldenGate", 0, "", "Test Notification", "Notifications are working in Liquid Glass.", 5000, 1);
 }
 
 void CNotifDaemon::onCloseNotification(uint32_t id) {

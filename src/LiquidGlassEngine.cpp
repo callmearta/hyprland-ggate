@@ -19,6 +19,7 @@ struct GLStateGuard {
     GLint prevVBO = 0;
     GLint prevDrawFB = 0;
     GLint prevReadFB = 0;
+    GLint prevPackPBO = 0;
     GLint prevActiveTex = 0;
     GLint prevTex2D = 0;
     GLboolean prevBlend = GL_FALSE;
@@ -33,6 +34,7 @@ struct GLStateGuard {
         glGetIntegerv(GL_ARRAY_BUFFER_BINDING, &prevVBO);
         glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &prevDrawFB);
         glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &prevReadFB);
+        glGetIntegerv(GL_PIXEL_PACK_BUFFER_BINDING, &prevPackPBO);
         glGetIntegerv(GL_ACTIVE_TEXTURE, &prevActiveTex);
         glActiveTexture(GL_TEXTURE0);
         glGetIntegerv(GL_TEXTURE_BINDING_2D, &prevTex2D);
@@ -59,6 +61,7 @@ struct GLStateGuard {
         glActiveTexture(prevActiveTex);
         glBindFramebuffer(GL_DRAW_FRAMEBUFFER, prevDrawFB);
         glBindFramebuffer(GL_READ_FRAMEBUFFER, prevReadFB);
+        glBindBuffer(GL_PIXEL_PACK_BUFFER, prevPackPBO);
         glBindBuffer(GL_ARRAY_BUFFER, prevVBO);
         glBindVertexArray(prevVAO);
         glUseProgram(prevProg);
@@ -181,8 +184,25 @@ out vec4 fragColor;
 uniform sampler2D uTex;
 uniform float uAlpha;
 uniform float uDarkInk;
+uniform float uBlur;
+uniform vec2 uTexel;
 void main() {
-    vec4 c = texture(uTex, qt_TexCoord0);
+    vec4 c;
+    if (uBlur <= 0.01) {
+        c = texture(uTex, qt_TexCoord0);
+    } else {
+        vec2 o = uTexel * uBlur;
+        vec2 d = o * 0.70710678;
+        c  = texture(uTex, qt_TexCoord0) * 0.22;
+        c += texture(uTex, qt_TexCoord0 + vec2( o.x, 0.0)) * 0.12;
+        c += texture(uTex, qt_TexCoord0 + vec2(-o.x, 0.0)) * 0.12;
+        c += texture(uTex, qt_TexCoord0 + vec2(0.0,  o.y)) * 0.12;
+        c += texture(uTex, qt_TexCoord0 + vec2(0.0, -o.y)) * 0.12;
+        c += texture(uTex, qt_TexCoord0 + vec2( d.x,  d.y)) * 0.075;
+        c += texture(uTex, qt_TexCoord0 + vec2(-d.x,  d.y)) * 0.075;
+        c += texture(uTex, qt_TexCoord0 + vec2( d.x, -d.y)) * 0.075;
+        c += texture(uTex, qt_TexCoord0 + vec2(-d.x, -d.y)) * 0.075;
+    }
     float glyph = max(c.r, max(c.g, c.b));
     vec4 darkVer = vec4(vec3(0.06, 0.07, 0.09) * glyph, glyph);
     fragColor = mix(c, darkVer, uDarkInk) * uAlpha;
@@ -264,6 +284,8 @@ bool CLiquidGlassEngine::initQuadProgram() {
     m_qTex = glGetUniformLocation(m_quadProg, "uTex");
     m_qAlpha = glGetUniformLocation(m_quadProg, "uAlpha");
     m_qDarkInk = glGetUniformLocation(m_quadProg, "uDarkInk");
+    m_qBlur = glGetUniformLocation(m_quadProg, "uBlur");
+    m_qTexel = glGetUniformLocation(m_quadProg, "uTexel");
     return true;
 }
 
@@ -359,6 +381,28 @@ bool CLiquidGlassEngine::captureFrozenFrame(GLuint curFB, int fbW, int fbH, std:
         glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
         glReadPixels(0, 0, fbW, fbH, GL_RGBA, GL_UNSIGNED_BYTE, outRgba->data());
     }
+    return true;
+}
+
+bool CLiquidGlassEngine::readFrozenRegion(int x, int y, int w, int h, std::vector<uint8_t>& outRgba) {
+    if (!m_frozenFB || m_frozenW <= 0 || m_frozenH <= 0) return false;
+    int x0 = std::clamp(x, 0, m_frozenW);
+    int y0 = std::clamp(y, 0, m_frozenH);
+    int x1 = std::clamp(x + w, 0, m_frozenW);
+    int y1 = std::clamp(y + h, 0, m_frozenH);
+    int cw = x1 - x0;
+    int ch = y1 - y0;
+    if (cw <= 0 || ch <= 0) return false;
+
+    GLStateGuard guard;
+    GLint prevAlign = 4;
+    glGetIntegerv(GL_PACK_ALIGNMENT, &prevAlign);
+    glPixelStorei(GL_PACK_ALIGNMENT, 4);
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, m_frozenFB);
+    glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
+    outRgba.resize(static_cast<size_t>(cw) * ch * 4);
+    glReadPixels(x0, y0, cw, ch, GL_RGBA, GL_UNSIGNED_BYTE, outRgba.data());
+    glPixelStorei(GL_PACK_ALIGNMENT, prevAlign);
     return true;
 }
 
@@ -493,6 +537,7 @@ bool CLiquidGlassEngine::beginFrame(int fbW, int fbH) {
     glGetIntegerv(GL_SCISSOR_BOX, s.prevScissorBox);
     s.active = true;
     m_clipActive = false;
+    m_quadBlur = 0.0f;
 
     glDisable(GL_SCISSOR_TEST);
     glEnable(GL_BLEND);
@@ -508,6 +553,7 @@ void CLiquidGlassEngine::endFrame() {
     if (!s.active) return;
     s.active = false;
     m_clipActive = false;
+    m_quadBlur = 0.0f;
     glViewport(s.prevViewport[0], s.prevViewport[1], s.prevViewport[2], s.prevViewport[3]);
     glScissor(s.prevScissorBox[0], s.prevScissorBox[1], s.prevScissorBox[2], s.prevScissorBox[3]);
     if (s.prevScissor) glEnable(GL_SCISSOR_TEST);
@@ -657,6 +703,8 @@ void CLiquidGlassEngine::drawTextureQuad(GLuint texID, float x, float y, float w
     glUniform1i(m_qTex, 0);
     glUniform1f(m_qAlpha, alpha);
     glUniform1f(m_qDarkInk, darkInk);
+    glUniform1f(m_qBlur, m_quadBlur);
+    glUniform2f(m_qTexel, 1.0f / std::max(1.0f, w), 1.0f / std::max(1.0f, h));
 
     glBindVertexArray(m_vao);
     glBindBuffer(GL_ARRAY_BUFFER, m_vbo);
@@ -695,6 +743,8 @@ void CLiquidGlassEngine::drawTextureQuadUV(GLuint texID, float x, float y, float
     glUniform1i(m_qTex, 0);
     glUniform1f(m_qAlpha, alpha);
     glUniform1f(m_qDarkInk, 0.0f);
+    glUniform1f(m_qBlur, 0.0f);
+    glUniform2f(m_qTexel, 0.0f, 0.0f);
 
     glBindVertexArray(m_vao);
     glBindBuffer(GL_ARRAY_BUFFER, m_vbo);
