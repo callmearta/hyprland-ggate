@@ -20,7 +20,7 @@ def main():
                         "float rad = (frost * 1.5) * mix(0.55, 1.0, smoothstep(0.0, bz, t));")
     body = body.replace("int taps = interior ? 6 : (frost <= 1.2 ? 6 : TAPS);", "int taps = TAPS;")
     body = body.replace("return clamp(log2(max(gap, 1.0)) - 0.15, 0.0, 6.0);",
-                        "return clamp(log2(max(gap, 1.0)) + 0.35, 0.0, 6.0);")
+                        "return clamp(log2(max(gap, 1.0)) - 0.65, 0.0, 5.0);")
     # Reduce top-left inner bevel/shadow by 60%
     body = body.replace("const float BROAD_SPEC = 0.2;", "const float BROAD_SPEC = 0.08;")
     body = body.replace("wide * 0.10 * (0.30 + spec)", "wide * 0.04 * (0.30 + spec)")

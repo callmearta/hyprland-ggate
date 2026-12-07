@@ -57,7 +57,14 @@ class CCairoTexCache {
         int h = 0;
         std::vector<uint8_t> rgba;
     };
-    std::unordered_map<std::string, SGLTex> m_cache;
+    struct SCacheEntry {
+        SGLTex tex;
+        uint64_t lastUse = 0;
+    };
+    std::unordered_map<std::string, SCacheEntry> m_cache;
+    uint64_t m_useTick = 0;
+    bool findCached(const std::string& key, SGLTex& out);
+    void putCached(const std::string& key, SGLTex tex);
     std::mutex m_preMtx;
     std::vector<SPredecoded> m_predecoded;
 };

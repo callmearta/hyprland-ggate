@@ -238,7 +238,12 @@ void CGoldenGateDeco::renderPass(Render::CRenderContext& ctx, PHLMONITOR pMonito
     const float ph = static_cast<float>(boxG.h * scale);
 
     auto curFB = Hyprutils::Memory::dc<Render::GL::CGLFramebuffer*>(ctx.m_data.currentFB.get());
-    if (!curFB || !g_glassEngine.captureBackdrop(curFB->getFBID(), fbW, fbH, false)) return;
+    const int pad = static_cast<int>(std::ceil(36.0f * scale));
+    const int rx = std::max(0, static_cast<int>(std::floor(px)) - pad);
+    const int ry = std::max(0, static_cast<int>(std::floor(py)) - pad);
+    const int rx2 = std::min(fbW, static_cast<int>(std::ceil(px + pw)) + pad);
+    const int ry2 = std::min(fbH, static_cast<int>(std::ceil(py + ph)) + pad);
+    if (!curFB || !g_glassEngine.captureBackdropRegion(curFB->getFBID(), fbW, fbH, rx, ry, rx2 - rx, ry2 - ry)) return;
     if (!g_glassEngine.beginFrame(fbW, fbH)) return;
 
     const float hoverClamped = std::clamp(m_hoverT, 0.0f, 1.0f);

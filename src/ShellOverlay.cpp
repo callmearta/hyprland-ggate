@@ -747,6 +747,8 @@ void CShellOverlay::tickAnimations(PHLMONITOR pMonitor) {
     m_lockScreen.tick(dt);
     m_capture.tick(dt);
     m_osd.tick(dt);
+    g_sysState.setDetailedPoll(m_controlCenterOpen || m_settings.isOpen() || m_capture.isOpen());
+    g_sysState.setMediaVisible((m_cfg.showWidgets && !m_hasWindows) || m_controlCenterOpen || m_lockScreen.isLocked());
     m_notifs.setOptions(m_cfg.notifDnd, m_cfg.notifSound, m_cfg.notifBanners);
     m_toastsAnim = m_notifs.tickToasts(dt);
 
@@ -901,6 +903,10 @@ void CShellOverlay::render(Render::CRenderContext& ctx, PHLMONITOR pMonitor) {
     }
     if (m_capture.hasPendingCrop()) {
         m_capture.processPendingCrop(g_glassEngine);
+    }
+    if (!m_capture.isVisible() && g_glassEngine.hasFrozenFrame()) {
+        g_glassEngine.releaseFrozenFrame();
+        m_capture.clearFrozenTex();
     }
 
     m_dockVisualAnim = false;
@@ -2138,12 +2144,30 @@ void CShellOverlay::onMouseMove(Vector2D pos) {
         const float trW = pw - (m_dragSlider == 2 ? 104.f : 74.f) * scale;
         const float mx = static_cast<float>((pos.x - mon->m_position.x) * scale);
         int pct = std::clamp(static_cast<int>(((mx - trX) / std::max(1.f, trW)) * 100.f), 5, 100);
-        if (m_dragSlider == 1) CSystemState::spawnDetached("brightnessctl set " + std::to_string(pct) + "%");
-        else CSystemState::spawnDetached("wpctl set-volume @DEFAULT_AUDIO_SINK@ " + std::to_string(pct) + "%");
+        auto now = std::chrono::steady_clock::now();
+        if (pct != m_lastDragPct &&
+            std::chrono::duration_cast<std::chrono::milliseconds>(now - m_lastDragCmdTime).count() >= 30) {
+            m_lastDragPct = pct;
+            m_lastDragCmdTime = now;
+            if (m_dragSlider == 1) CSystemState::spawnDetached("brightnessctl set " + std::to_string(pct) + "%");
+            else CSystemState::spawnDetached("wpctl set-volume @DEFAULT_AUDIO_SINK@ " + std::to_string(pct) + "%");
+        }
     }
-    if (pos.y <= mon->m_position.y + 38 || pos.y >= mon->m_position.y + mon->m_size.y - 110 ||
-        m_barVis > 0.01f || m_dockVis > 0.01f || m_controlCenterOpen || m_appleMenuOpen || !m_activeAppMenu.empty()) {
-        g_pHyprRenderer->damageMonitor(mon);
+    {
+        const float scale = mon->m_scale;
+        const float ly = static_cast<float>(pos.y - mon->m_position.y);
+        const float monH = static_cast<float>(mon->m_size.y);
+        const float mx = static_cast<float>((pos.x - mon->m_position.x) * scale);
+        const float fbW = static_cast<float>(mon->m_pixelSize.x);
+        const bool inBarZone = (ly >= 0.0 && ly <= m_cfg.barHeight + 10.0);
+        const bool inDockZone = (ly >= monH - (m_cfg.dockIconSize + 64.0) && ly <= monH);
+        const bool inPopupZone = (m_controlCenterOpen && mx >= fbW - 360.0f * scale) || m_appleMenuOpen || !m_activeAppMenu.empty();
+        if (inBarZone || m_wasInBarZone || inDockZone || m_wasInDockZone || inPopupZone || m_wasInPopupZone || m_dragSlider != 0) {
+            g_pHyprRenderer->damageMonitor(mon);
+        }
+        m_wasInBarZone = inBarZone;
+        m_wasInDockZone = inDockZone;
+        m_wasInPopupZone = inPopupZone;
     }
     {
         const float mx = static_cast<float>((pos.x - mon->m_position.x) * mon->m_scale);
@@ -2263,6 +2287,7 @@ void CShellOverlay::onMouseButton(Event::SCallbackInfo& info, IPointer::SButtonE
     }
     if (e.state != WL_POINTER_BUTTON_STATE_PRESSED) {
         m_dragSlider = 0;
+        m_lastDragPct = -1;
         if (m_dockPressIdx >= 0) {
             info.cancelled = true;
             int idx = m_dockPressIdx;
@@ -2464,9 +2489,9 @@ void CShellOverlay::onMouseButton(Event::SCallbackInfo& info, IPointer::SButtonE
         else if (id == "dark") {
             m_cfg.darkMode = !m_cfg.darkMode;
             m_cfg.save();
-        } else if (id == "prev") CSystemState::spawnDetached("playerctl previous");
-        else if (id == "play") CSystemState::spawnDetached("playerctl play-pause");
-        else if (id == "next") CSystemState::spawnDetached("playerctl next");
+        } else if (id == "prev") { CSystemState::spawnDetached("playerctl previous"); g_sysState.triggerPoll(); }
+        else if (id == "play") { CSystemState::spawnDetached("playerctl play-pause"); g_sysState.triggerPoll(); }
+        else if (id == "next") { CSystemState::spawnDetached("playerctl next"); g_sysState.triggerPoll(); }
         else if (id == "mission") { closePopups(); CSystemState::spawnDetached("hyprctl dispatch hyprexpo:expo toggle || hyprctl dispatch hymission:toggle"); }
         else if (id == "shot") { openCapture(ECaptureStartMode::Default); }
         else if (id == "pwr_lock") { lockScreen(); }

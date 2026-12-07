@@ -148,6 +148,8 @@ class CSystemState {
     SSystemSnapshot snapshot();
     void setKbLayout(const std::string& layout);
     void triggerPoll();
+    void setDetailedPoll(bool active);
+    void setMediaVisible(bool visible);
 
     void setKeepAwake(bool on);
     void setNightShift(bool on, int tempK = 4200);
@@ -185,6 +187,9 @@ class CSystemState {
     std::atomic<bool> m_wakePoll{false};
     std::atomic<bool> m_forceWeather{false};
     std::atomic<bool> m_baselineReady{false};
+    std::atomic<bool> m_detailedPoll{false};
+    std::atomic<bool> m_mediaVisible{true};
+    std::atomic<bool> m_forceTopologyPoll{false};
     std::mutex m_osdCbMtx;
     OsdCallback m_osdCb;
     std::string m_customWeatherCity;

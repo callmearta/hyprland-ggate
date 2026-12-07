@@ -311,6 +311,15 @@ void CSystemState::triggerPoll() {
     m_wakePoll.store(true);
 }
 
+void CSystemState::setDetailedPoll(bool active) {
+    bool prev = m_detailedPoll.exchange(active);
+    if (active && !prev) triggerPoll();
+}
+
+void CSystemState::setMediaVisible(bool visible) {
+    m_mediaVisible.store(visible);
+}
+
 void CSystemState::setKeepAwake(bool on) {
     if (on && m_keepAwakePid > 0 && kill(m_keepAwakePid, 0) == 0) {
         std::lock_guard<std::mutex> lk(m_mtx);
@@ -761,32 +770,43 @@ void CSystemState::pollOnce(bool includeSlow) {
     }
 
     if (includeSlow) {
-        // Wi-Fi
-        std::string wifi = runCmd("nmcli -t -f ACTIVE,SSID dev wifi 2>/dev/null | grep '^yes:' | head -n1 | cut -d: -f2-");
-    if (!wifi.empty()) {
-        next.wifiEnabled = true;
-        next.wifiSsid = wifi;
-    } else {
-        std::string radio = runCmd("nmcli radio wifi 2>/dev/null");
-        next.wifiEnabled = (radio != "disabled");
-        next.wifiSsid = next.wifiEnabled ? "Not Connected" : "Off";
-    }
+        static int slowTick = 0;
+        const bool needDetails = !m_baselineReady.load() || m_detailedPoll.load() || m_forceTopologyPoll.exchange(false);
+        const bool checkStatusIcons = needDetails || (slowTick % 2 == 0);
+        slowTick++;
 
-    // Bluetooth
-    std::string bt = runCmd("bluetoothctl show 2>/dev/null | awk '/Powered:/ {print $2; exit}'");
-    next.btEnabled = (bt == "yes");
+        if (checkStatusIcons) {
+            // Wi-Fi
+            std::string wifi = runCmd("nmcli -t -f ACTIVE,SSID dev wifi 2>/dev/null | grep '^yes:' | head -n1 | cut -d: -f2-");
+            if (!wifi.empty()) {
+                next.wifiEnabled = true;
+                next.wifiSsid = wifi;
+            } else {
+                std::string radio = runCmd("nmcli radio wifi 2>/dev/null");
+                next.wifiEnabled = (radio != "disabled");
+                next.wifiSsid = next.wifiEnabled ? "Not Connected" : "Off";
+            }
 
-    // Volume
-    std::string vol = runCmd("wpctl get-volume @DEFAULT_AUDIO_SINK@ 2>/dev/null");
-    if (!vol.empty()) {
-        float v = 0.5f;
-        if (sscanf(vol.c_str(), "Volume: %f", &v) == 1) {
-            next.volumePct = std::clamp(static_cast<int>(v * 100.0f + 0.5f), 0, 150);
+            // Bluetooth
+            std::string bt = runCmd("bluetoothctl show 2>/dev/null | awk '/Powered:/ {print $2; exit}'");
+            next.btEnabled = (bt == "yes");
         }
-        next.muted = (vol.find("[MUTED]") != std::string::npos);
-    }
-    std::string mvol = runCmd("wpctl get-volume @DEFAULT_AUDIO_SOURCE@ 2>/dev/null");
-    next.micMuted = (mvol.find("[MUTED]") != std::string::npos);
+
+        if (!m_baselineReady.load() || needDetails) {
+            // Volume (steady-state is live via pactl subscribe)
+            std::string vol = runCmd("wpctl get-volume @DEFAULT_AUDIO_SINK@ 2>/dev/null");
+            if (!vol.empty()) {
+                float v = 0.5f;
+                if (sscanf(vol.c_str(), "Volume: %f", &v) == 1) {
+                    next.volumePct = std::clamp(static_cast<int>(v * 100.0f + 0.5f), 0, 150);
+                }
+                next.muted = (vol.find("[MUTED]") != std::string::npos);
+            }
+            std::string mvol = runCmd("wpctl get-volume @DEFAULT_AUDIO_SOURCE@ 2>/dev/null");
+            next.micMuted = (mvol.find("[MUTED]") != std::string::npos);
+        }
+
+    if (needDetails) {
 
     // Audio Sinks & Sources
     next.audioSinks.clear();
@@ -914,6 +934,40 @@ void CSystemState::pollOnce(bool includeSlow) {
         if (!pp.empty()) next.powerProfile = pp;
     }
 
+    // Monitors (hyprctl monitors -j)
+    {
+        std::string mjson = runCmd("hyprctl monitors -j 2>/dev/null");
+        next.monitors.clear();
+        size_t pos = 0;
+        while ((pos = mjson.find("\"name\":", pos)) != std::string::npos) {
+            SMonitorInfo mi;
+            auto q1 = mjson.find('"', pos + 7);
+            auto q2 = (q1 == std::string::npos) ? std::string::npos : mjson.find('"', q1 + 1);
+            if (q1 != std::string::npos && q2 != std::string::npos) mi.name = mjson.substr(q1 + 1, q2 - q1 - 1);
+            auto findInt = [&](const char* k, int& out) {
+                auto p = mjson.find(k, pos);
+                if (p != std::string::npos && p < pos + 450) {
+                    p = mjson.find(':', p);
+                    if (p != std::string::npos) try { out = std::stoi(mjson.substr(p + 1)); } catch (...) {}
+                }
+            };
+            auto findFlt = [&](const char* k, float& out) {
+                auto p = mjson.find(k, pos);
+                if (p != std::string::npos && p < pos + 450) {
+                    p = mjson.find(':', p);
+                    if (p != std::string::npos) try { out = std::stof(mjson.substr(p + 1)); } catch (...) {}
+                }
+            };
+            findInt("\"width\":", mi.width);
+            findInt("\"height\":", mi.height);
+            findFlt("\"refreshRate\":", mi.refreshHz);
+            findFlt("\"scale\":", mi.scale);
+            if (!mi.name.empty()) next.monitors.push_back(std::move(mi));
+            pos += 8;
+        }
+    }
+    } // end needDetails
+
     // Static System Info (cached once)
     static bool sysInfoCached = false;
     static std::string sOs = "CachyOS", sKern, sCpu, sGpu;
@@ -999,38 +1053,6 @@ void CSystemState::pollOnce(bool includeSlow) {
     next.userFullName = sFull;
     next.userAvatarPath = sAvatar;
 
-    // Monitors (hyprctl monitors -j)
-    {
-        std::string mjson = runCmd("hyprctl monitors -j 2>/dev/null");
-        next.monitors.clear();
-        size_t pos = 0;
-        while ((pos = mjson.find("\"name\":", pos)) != std::string::npos) {
-            SMonitorInfo mi;
-            auto q1 = mjson.find('"', pos + 7);
-            auto q2 = (q1 == std::string::npos) ? std::string::npos : mjson.find('"', q1 + 1);
-            if (q1 != std::string::npos && q2 != std::string::npos) mi.name = mjson.substr(q1 + 1, q2 - q1 - 1);
-            auto findInt = [&](const char* k, int& out) {
-                auto p = mjson.find(k, pos);
-                if (p != std::string::npos && p < pos + 450) {
-                    p = mjson.find(':', p);
-                    if (p != std::string::npos) try { out = std::stoi(mjson.substr(p + 1)); } catch (...) {}
-                }
-            };
-            auto findFlt = [&](const char* k, float& out) {
-                auto p = mjson.find(k, pos);
-                if (p != std::string::npos && p < pos + 450) {
-                    p = mjson.find(':', p);
-                    if (p != std::string::npos) try { out = std::stof(mjson.substr(p + 1)); } catch (...) {}
-                }
-            };
-            findInt("\"width\":", mi.width);
-            findInt("\"height\":", mi.height);
-            findFlt("\"refreshRate\":", mi.refreshHz);
-            findFlt("\"scale\":", mi.scale);
-            if (!mi.name.empty()) next.monitors.push_back(std::move(mi));
-            pos += 8;
-        }
-    }
     m_baselineReady.store(true);
     } // end includeSlow
 
@@ -1040,8 +1062,13 @@ void CSystemState::pollOnce(bool includeSlow) {
     next.trashFull = fs::exists(trashDir, ec) && !fs::is_empty(trashDir, ec);
 
     // Media (MPRIS via playerctl)
-    std::string meta = runCmd("playerctl metadata --format '{{status}}\t{{title}}\t{{artist}}\t{{album}}\t{{mpris:artUrl}}\t{{mpris:length}}' 2>/dev/null");
-    if (!meta.empty()) {
+    static int mediaSkip = 0;
+    static bool hadPlayer = false;
+    bool runMediaPoll = hadPlayer || m_detailedPoll.load() || m_mediaVisible.load() || (++mediaSkip % 3 == 0);
+    std::string meta = runMediaPoll ? runCmd("playerctl metadata --format '{{status}}\t{{title}}\t{{artist}}\t{{album}}\t{{mpris:artUrl}}\t{{mpris:length}}' 2>/dev/null") : "";
+    if (!runMediaPoll) {
+        // Keep previous media state untouched when skipped
+    } else if (!meta.empty()) {
         std::vector<std::string> parts;
         size_t start = 0;
         for (int k = 0; k < 5; ++k) {
@@ -1052,6 +1079,7 @@ void CSystemState::pollOnce(bool includeSlow) {
         }
         parts.push_back(start <= meta.size() ? meta.substr(start) : "");
         if (parts.size() >= 6 && (parts[0] == "Playing" || parts[0] == "Paused")) {
+            hadPlayer = true;
             next.mediaHasPlayer = true;
             next.mediaPlaying = (parts[0] == "Playing");
             next.mediaTitle = parts[1].empty() ? "Playing" : parts[1];
@@ -1059,13 +1087,18 @@ void CSystemState::pollOnce(bool includeSlow) {
             next.mediaAlbum = parts[3];
             next.mediaArtUrl = parts[4];
             try { next.mediaLengthSec = static_cast<float>(std::stoll(parts[5])) / 1000000.0f; } catch (...) { next.mediaLengthSec = 0.f; }
-            std::string posS = runCmd("playerctl position 2>/dev/null");
-            try { next.mediaPositionSec = std::max(0.f, std::stof(posS)); } catch (...) { next.mediaPositionSec = 0.f; }
-            next.mediaPosSyncedAt = std::chrono::steady_clock::now();
-            std::string shufS = runCmd("playerctl shuffle 2>/dev/null");
-            next.mediaShuffle = (shufS == "On");
-            std::string loopS = runCmd("playerctl loop 2>/dev/null");
-            next.mediaLoop = (loopS == "Track") ? 1 : (loopS == "Playlist" ? 2 : 0);
+            if (m_mediaVisible.load() || m_detailedPoll.load()) {
+                std::string psl = runCmd("printf '%s\\t%s\\t%s' \"$(playerctl position 2>/dev/null)\" \"$(playerctl shuffle 2>/dev/null)\" \"$(playerctl loop 2>/dev/null)\"");
+                size_t t1 = psl.find('\t');
+                size_t t2 = (t1 == std::string::npos) ? std::string::npos : psl.find('\t', t1 + 1);
+                std::string posS = (t1 == std::string::npos) ? psl : psl.substr(0, t1);
+                std::string shufS = (t1 != std::string::npos && t2 != std::string::npos) ? psl.substr(t1 + 1, t2 - t1 - 1) : "";
+                std::string loopS = (t2 != std::string::npos) ? psl.substr(t2 + 1) : "";
+                try { next.mediaPositionSec = std::max(0.f, std::stof(posS)); } catch (...) { next.mediaPositionSec = 0.f; }
+                next.mediaPosSyncedAt = std::chrono::steady_clock::now();
+                next.mediaShuffle = (shufS == "On");
+                next.mediaLoop = (loopS == "Track") ? 1 : (loopS == "Playlist" ? 2 : 0);
+            }
 
             // Album art resolve & dominant color
             if (next.mediaArtUrl != m_lastArtUrl) {
@@ -1176,6 +1209,7 @@ void CSystemState::pollOnce(bool includeSlow) {
                 }
             }
         } else {
+            hadPlayer = false;
             next.mediaHasPlayer = false;
             next.mediaPlaying = false;
             next.mediaTitle = "Not Playing";
@@ -1189,6 +1223,7 @@ void CSystemState::pollOnce(bool includeSlow) {
             m_lastLyricsKey.clear();
         }
     } else {
+        hadPlayer = false;
         next.mediaHasPlayer = false;
         next.mediaPlaying = false;
         next.mediaTitle = "Not Playing";
@@ -1268,7 +1303,10 @@ void CSystemState::audioMonitorLoop() {
                 topologyChanged = true;
             }
         }
-        if (topologyChanged) triggerPoll();
+        if (topologyChanged) {
+            m_forceTopologyPoll.store(true);
+            triggerPoll();
+        }
 
         bool ready = m_baselineReady.load() &&
                      std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - startTime).count() > 1000;

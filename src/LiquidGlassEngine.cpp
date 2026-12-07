@@ -219,6 +219,8 @@ void CLiquidGlassEngine::destroy() {
     if (eglGetCurrentContext() != EGL_NO_CONTEXT) {
         if (m_snapFB) glDeleteFramebuffers(1, &m_snapFB);
         if (m_snapTex) glDeleteTextures(1, &m_snapTex);
+        if (m_regFB) glDeleteFramebuffers(1, &m_regFB);
+        if (m_regTex) glDeleteTextures(1, &m_regTex);
         if (m_frozenFB) glDeleteFramebuffers(1, &m_frozenFB);
         if (m_frozenTex) glDeleteTextures(1, &m_frozenTex);
         if (m_whiteTex) glDeleteTextures(1, &m_whiteTex);
@@ -230,10 +232,19 @@ void CLiquidGlassEngine::destroy() {
         if (m_glassProg) glDeleteProgram(m_glassProg);
         if (m_quadProg) glDeleteProgram(m_quadProg);
     }
-    m_snapFB = m_snapTex = m_frozenFB = m_frozenTex = m_whiteTex = m_lumaFB = m_lumaTex = m_vbo = m_vao = m_glassProg = m_quadProg = 0;
+    m_snapFB = m_snapTex = m_regFB = m_regTex = m_frozenFB = m_frozenTex = m_whiteTex = m_lumaFB = m_lumaTex = m_vbo = m_vao = m_glassProg = m_quadProg = 0;
     m_lumaPBO[0] = m_lumaPBO[1] = 0;
-    m_lumaPboPrimed = m_lumaValid = false;
-    m_snapW = m_snapH = m_frozenW = m_frozenH = 0;
+    m_lumaPboPrimed = m_lumaValid = m_useRegionSnap = false;
+    m_snapW = m_snapH = m_regTexW = m_regTexH = m_frozenW = m_frozenH = 0;
+}
+
+void CLiquidGlassEngine::releaseFrozenFrame() {
+    if (eglGetCurrentContext() != EGL_NO_CONTEXT) {
+        if (m_frozenFB) glDeleteFramebuffers(1, &m_frozenFB);
+        if (m_frozenTex) glDeleteTextures(1, &m_frozenTex);
+    }
+    m_frozenFB = m_frozenTex = 0;
+    m_frozenW = m_frozenH = 0;
 }
 
 bool CLiquidGlassEngine::initGlassProgram() {
@@ -310,14 +321,16 @@ bool CLiquidGlassEngine::ensureInit() {
 
 bool CLiquidGlassEngine::ensureSnapshotFB(int w, int h) {
     if (w <= 0 || h <= 0) return false;
-    if (m_snapFB && m_snapTex && m_snapW == w && m_snapH == h) return true;
+    int hw = std::max(1, w / 2);
+    int hh = std::max(1, h / 2);
+    if (m_snapFB && m_snapTex && m_snapW == hw && m_snapH == hh) return true;
 
     if (m_snapFB) glDeleteFramebuffers(1, &m_snapFB);
     if (m_snapTex) glDeleteTextures(1, &m_snapTex);
 
     glGenTextures(1, &m_snapTex);
     glBindTexture(GL_TEXTURE_2D, m_snapTex);
-    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, hw, hh, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
@@ -327,8 +340,8 @@ bool CLiquidGlassEngine::ensureSnapshotFB(int w, int h) {
     glBindFramebuffer(GL_FRAMEBUFFER, m_snapFB);
     glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, m_snapTex, 0);
 
-    m_snapW = w;
-    m_snapH = h;
+    m_snapW = hw;
+    m_snapH = hh;
     return glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE;
 }
 
@@ -340,12 +353,52 @@ bool CLiquidGlassEngine::captureBackdrop(GLuint curFB, int fbW, int fbH, bool wi
     glDisable(GL_SCISSOR_TEST);
     glBindFramebuffer(GL_READ_FRAMEBUFFER, curFB);
     glBindFramebuffer(GL_DRAW_FRAMEBUFFER, m_snapFB);
-    glBlitFramebuffer(0, 0, fbW, fbH, 0, 0, fbW, fbH, GL_COLOR_BUFFER_BIT, GL_LINEAR);
+    glBlitFramebuffer(0, 0, fbW, fbH, 0, 0, m_snapW, m_snapH, GL_COLOR_BUFFER_BIT, GL_LINEAR);
 
     glActiveTexture(GL_TEXTURE0);
     glBindTexture(GL_TEXTURE_2D, m_snapTex);
     glGenerateMipmap(GL_TEXTURE_2D);
+    m_useRegionSnap = false;
     if (withLuma) captureLuma(curFB, fbW, fbH);
+    return true;
+}
+
+bool CLiquidGlassEngine::captureBackdropRegion(GLuint curFB, int fbW, int fbH, int rx, int ry, int rw, int rh) {
+    if (!ensureInit() || fbW <= 0 || fbH <= 0 || rw <= 0 || rh <= 0) return false;
+    int tw = std::max(1, rw / 2);
+    int th = std::max(1, rh / 2);
+    GLStateGuard guard;
+    if (!m_regFB || !m_regTex || m_regTexW != tw || m_regTexH != th) {
+        if (m_regFB) glDeleteFramebuffers(1, &m_regFB);
+        if (m_regTex) glDeleteTextures(1, &m_regTex);
+        glGenTextures(1, &m_regTex);
+        glBindTexture(GL_TEXTURE_2D, m_regTex);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, tw, th, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+        glGenFramebuffers(1, &m_regFB);
+        glBindFramebuffer(GL_FRAMEBUFFER, m_regFB);
+        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, m_regTex, 0);
+        m_regTexW = tw;
+        m_regTexH = th;
+        if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) return false;
+    }
+
+    glDisable(GL_SCISSOR_TEST);
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, curFB);
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, m_regFB);
+    glBlitFramebuffer(rx, ry, rx + rw, ry + rh, 0, 0, tw, th, GL_COLOR_BUFFER_BIT, GL_LINEAR);
+
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_2D, m_regTex);
+    glGenerateMipmap(GL_TEXTURE_2D);
+    m_useRegionSnap = true;
+    m_regX = rx;
+    m_regY = ry;
+    m_regW = rw;
+    m_regH = rh;
     return true;
 }
 
@@ -408,6 +461,12 @@ bool CLiquidGlassEngine::readFrozenRegion(int x, int y, int w, int h, std::vecto
 
 void CLiquidGlassEngine::captureLuma(GLuint srcFB, int fbW, int fbH) {
     if (!ensureInit() || fbW <= 0 || fbH <= 0) return;
+    auto now = std::chrono::steady_clock::now();
+    if (m_lumaValid && m_lastLumaTime != std::chrono::steady_clock::time_point{} &&
+        std::chrono::duration_cast<std::chrono::milliseconds>(now - m_lastLumaTime).count() < 80) {
+        return;
+    }
+    m_lastLumaTime = now;
     if (!m_lumaFB) {
         glGenTextures(1, &m_lumaTex);
         glBindTexture(GL_TEXTURE_2D, m_lumaTex);
@@ -554,6 +613,7 @@ void CLiquidGlassEngine::endFrame() {
     s.active = false;
     m_clipActive = false;
     m_quadBlur = 0.0f;
+    m_useRegionSnap = false;
     glViewport(s.prevViewport[0], s.prevViewport[1], s.prevViewport[2], s.prevViewport[3]);
     glScissor(s.prevScissorBox[0], s.prevScissorBox[1], s.prevScissorBox[2], s.prevScissorBox[3]);
     if (s.prevScissor) glEnable(GL_SCISSOR_TEST);
@@ -589,7 +649,8 @@ void CLiquidGlassEngine::popClip() {
 }
 
 void CLiquidGlassEngine::drawGlassCard(const SGlassParams& p, int fbW, int fbH) {
-    if (!m_glassProg || !m_snapTex || fbW <= 0 || fbH <= 0) return;
+    GLuint srcTex = (m_useRegionSnap && m_regTex) ? m_regTex : m_snapTex;
+    if (!m_glassProg || !srcTex || fbW <= 0 || fbH <= 0) return;
 
     const float qx = p.x - p.glassPad;
     const float qy = p.y - p.glassPad;
@@ -621,7 +682,7 @@ void CLiquidGlassEngine::drawGlassCard(const SGlassParams& p, int fbW, int fbH) 
 
     glUseProgram(m_glassProg);
     glActiveTexture(GL_TEXTURE0);
-    glBindTexture(GL_TEXTURE_2D, m_snapTex);
+    glBindTexture(GL_TEXTURE_2D, srcTex);
     glUniform1i(m_u.src, 0);
 
     glUniform1f(m_u.qt_Opacity, p.opacity);
@@ -638,10 +699,11 @@ void CLiquidGlassEngine::drawGlassCard(const SGlassParams& p, int fbW, int fbH) 
     glUniform1f(m_u.tintAmount, p.tintAmount);
 
     // Map card UV (0..1) into backdrop texture coordinates
-    const float uX = qx / fbW;
-    const float uW = qw / fbW;
-    const float uY = qy / fbH;
-    const float uH = qh / fbH;
+    const bool reg = (m_useRegionSnap && m_regTex && m_regW > 0 && m_regH > 0);
+    const float uX = reg ? (qx - m_regX) / m_regW : (qx / fbW);
+    const float uW = reg ? (qw / m_regW) : (qw / fbW);
+    const float uY = reg ? (qy - m_regY) / m_regH : (qy / fbH);
+    const float uH = reg ? (qh / m_regH) : (qh / fbH);
     glUniform4f(m_u.srcRect, uX, uY, uW, uH);
 
     glUniform2f(m_u.cursor, p.cursorX + p.glassPad, p.cursorY + p.glassPad);

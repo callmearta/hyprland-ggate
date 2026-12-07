@@ -123,6 +123,11 @@ class CShellOverlay {
 
     Vector2D m_mousePos{-1000, -1000};
     int m_dragSlider = 0; // 0=none, 1=brightness, 2=volume
+    int m_lastDragPct = -1;
+    std::chrono::steady_clock::time_point m_lastDragCmdTime{};
+    bool m_wasInBarZone = false;
+    bool m_wasInDockZone = false;
+    bool m_wasInPopupZone = false;
     float m_menuPopupX = 14.0f;
     float m_menuPopupY = 34.0f;
 

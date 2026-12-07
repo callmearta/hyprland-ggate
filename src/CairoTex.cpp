@@ -16,11 +16,39 @@ CCairoTexCache g_texCache;
 
 void CCairoTexCache::clear() {
     if (eglGetCurrentContext() != EGL_NO_CONTEXT) {
-        for (auto& [k, t] : m_cache) {
-            if (t.id) glDeleteTextures(1, &t.id);
+        for (auto& [k, e] : m_cache) {
+            if (e.tex.id) glDeleteTextures(1, &e.tex.id);
         }
     }
     m_cache.clear();
+}
+
+bool CCairoTexCache::findCached(const std::string& key, SGLTex& out) {
+    auto it = m_cache.find(key);
+    if (it == m_cache.end()) return false;
+    it->second.lastUse = ++m_useTick;
+    out = it->second.tex;
+    return true;
+}
+
+void CCairoTexCache::putCached(const std::string& key, SGLTex tex) {
+    m_cache[key] = {tex, ++m_useTick};
+    if (m_cache.size() > 768) {
+        std::vector<std::pair<uint64_t, std::string>> entries;
+        entries.reserve(m_cache.size());
+        for (const auto& [k, v] : m_cache) entries.emplace_back(v.lastUse, k);
+        const size_t evictCount = 128;
+        std::nth_element(entries.begin(), entries.begin() + evictCount, entries.end(),
+                         [](const auto& a, const auto& b) { return a.first < b.first; });
+        const bool hasCtx = (eglGetCurrentContext() != EGL_NO_CONTEXT);
+        for (size_t i = 0; i < evictCount; ++i) {
+            auto it = m_cache.find(entries[i].second);
+            if (it != m_cache.end()) {
+                if (hasCtx && it->second.tex.id) glDeleteTextures(1, &it->second.tex.id);
+                m_cache.erase(it);
+            }
+        }
+    }
 }
 
 namespace {
@@ -241,7 +269,7 @@ SGLTex CCairoTexCache::uploadCairo(cairo_surface_t* surf) {
 SGLTex CCairoTexCache::getText(const std::string& text, const std::string& fontDesc, float r, float g, float b, float a, bool shadow, int maxW, int maxLines) {
     std::string key = "txt:" + text + "|" + fontDesc + "|" + std::to_string((int)(r * 255)) + "," + std::to_string((int)(g * 255)) + "," + std::to_string((int)(b * 255)) + "," + std::to_string((int)(a * 255)) + "|" + (shadow ? "s" : "n");
     if (maxW > 0) key += "|w" + std::to_string(maxW) + "l" + std::to_string(maxLines);
-    if (auto it = m_cache.find(key); it != m_cache.end()) return it->second;
+    if (SGLTex c; findCached(key, c)) return c;
 
     const int pad = shadow ? 3 : 1;
     auto configureLayout = [&](PangoLayout* layout, PangoFontDescription* desc) {
@@ -295,19 +323,18 @@ SGLTex CCairoTexCache::getText(const std::string& text, const std::string& fontD
 
     SGLTex tex = uploadCairo(surf);
     cairo_surface_destroy(surf);
-    if (m_cache.size() > 2000) clear();
-    m_cache[key] = tex;
+    putCached(key, tex);
     return tex;
 }
 
 SGLTex CCairoTexCache::getPng(const std::string& path, int targetSize) {
     const std::string key = "png:" + path + "|" + std::to_string(targetSize);
-    if (auto it = m_cache.find(key); it != m_cache.end()) return it->second;
+    if (SGLTex c; findCached(key, c)) return c;
 
     int sw = 0, sh = 0;
     std::vector<uint8_t> rgba;
     if (!decodeImagePremul(path, sw, sh, rgba)) {
-        m_cache[key] = {};
+        putCached(key, {});
         return {};
     }
 
@@ -324,14 +351,14 @@ SGLTex CCairoTexCache::getPng(const std::string& path, int targetSize) {
     }
 
     SGLTex tex = uploadRgba(rgba.data(), dw, dh);
-    m_cache[key] = tex;
+    putCached(key, tex);
     return tex;
 }
 
 
 SGLTex CCairoTexCache::getAppearanceIcon(int size) {
     const std::string key = "app:" + std::to_string(size);
-    if (auto it = m_cache.find(key); it != m_cache.end()) return it->second;
+    if (SGLTex c; findCached(key, c)) return c;
 
     cairo_surface_t* surf = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, size, size);
     cairo_t* cr = cairo_create(surf);
@@ -348,20 +375,20 @@ SGLTex CCairoTexCache::getAppearanceIcon(int size) {
 
     SGLTex tex = uploadCairo(surf);
     cairo_surface_destroy(surf);
-    m_cache[key] = tex;
+    putCached(key, tex);
     return tex;
 }
 
 
 SGLTex CCairoTexCache::getSvgColor(const std::string& path, int size) {
     const std::string key = "svgc:" + path + "|" + std::to_string(size);
-    if (auto it = m_cache.find(key); it != m_cache.end()) return it->second;
+    if (SGLTex c; findCached(key, c)) return c;
 
     GError* err = nullptr;
     RsvgHandle* handle = rsvg_handle_new_from_file(path.c_str(), &err);
     if (err) g_error_free(err);
     if (!handle) {
-        m_cache[key] = {};
+        putCached(key, {});
         return {};
     }
 
@@ -374,14 +401,14 @@ SGLTex CCairoTexCache::getSvgColor(const std::string& path, int size) {
 
     SGLTex tex = uploadCairo(surf);
     cairo_surface_destroy(surf);
-    m_cache[key] = tex;
+    putCached(key, tex);
     return tex;
 }
 
 
 SGLTex CCairoTexCache::getCameraIcon(int size) {
     const std::string key = "cam:" + std::to_string(size);
-    if (auto it = m_cache.find(key); it != m_cache.end()) return it->second;
+    if (SGLTex c; findCached(key, c)) return c;
 
     cairo_surface_t* surf = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, size, size);
     cairo_t* cr = cairo_create(surf);
@@ -396,14 +423,14 @@ SGLTex CCairoTexCache::getCameraIcon(int size) {
 
     SGLTex tex = uploadCairo(surf);
     cairo_surface_destroy(surf);
-    m_cache[key] = tex;
+    putCached(key, tex);
     return tex;
 }
 
 
 SGLTex CCairoTexCache::getMissionIcon(int size) {
     const std::string key = "mis:" + std::to_string(size);
-    if (auto it = m_cache.find(key); it != m_cache.end()) return it->second;
+    if (SGLTex c; findCached(key, c)) return c;
 
     cairo_surface_t* surf = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, size, size);
     cairo_t* cr = cairo_create(surf);
@@ -418,20 +445,20 @@ SGLTex CCairoTexCache::getMissionIcon(int size) {
 
     SGLTex tex = uploadCairo(surf);
     cairo_surface_destroy(surf);
-    m_cache[key] = tex;
+    putCached(key, tex);
     return tex;
 }
 
 
 SGLTex CCairoTexCache::getSvgTinted(const std::string& path, int w, int h, float r, float g, float b, float a) {
     const std::string key = "svg:" + path + "|" + std::to_string(w) + "x" + std::to_string(h) + "|" + std::to_string((int)(r * 255)) + "," + std::to_string((int)(g * 255)) + "," + std::to_string((int)(b * 255)) + "," + std::to_string((int)(a * 255));
-    if (auto it = m_cache.find(key); it != m_cache.end()) return it->second;
+    if (SGLTex c; findCached(key, c)) return c;
 
     GError* err = nullptr;
     RsvgHandle* handle = rsvg_handle_new_from_file(path.c_str(), &err);
     if (err) g_error_free(err);
     if (!handle) {
-        m_cache[key] = {};
+        putCached(key, {});
         return {};
     }
 
@@ -447,7 +474,7 @@ SGLTex CCairoTexCache::getSvgTinted(const std::string& path, int w, int h, float
 
     SGLTex tex = uploadCairo(surf);
     cairo_surface_destroy(surf);
-    m_cache[key] = tex;
+    putCached(key, tex);
     return tex;
 }
 
@@ -456,7 +483,7 @@ SGLTex CCairoTexCache::getSvgTinted(const std::string& path, int w, int h, float
 
 SGLTex CCairoTexCache::getControlCenterIcon(int w, int h) {
     const std::string key = "ccicon:" + std::to_string(w) + "x" + std::to_string(h);
-    if (auto it = m_cache.find(key); it != m_cache.end()) return it->second;
+    if (SGLTex c; findCached(key, c)) return c;
 
     cairo_surface_t* surf = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, w, h);
     cairo_t* cr = cairo_create(surf);
@@ -480,7 +507,7 @@ SGLTex CCairoTexCache::getControlCenterIcon(int w, int h) {
 
     SGLTex tex = uploadCairo(surf);
     cairo_surface_destroy(surf);
-    m_cache[key] = tex;
+    putCached(key, tex);
     return tex;
 }
 
@@ -491,7 +518,7 @@ SGLTex CCairoTexCache::getControlCenterIcon(int w, int h) {
 
 SGLTex CCairoTexCache::getTrafficLight(int kind, bool focused, bool hovered, int size) {
     const std::string key = "tl:" + std::to_string(kind) + "|" + (focused ? "f" : "u") + "|" + (hovered ? "h" : "n") + "|" + std::to_string(size);
-    if (auto it = m_cache.find(key); it != m_cache.end()) return it->second;
+    if (SGLTex c; findCached(key, c)) return c;
 
     cairo_surface_t* surf = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, size, size);
     cairo_t* cr = cairo_create(surf);
@@ -551,7 +578,7 @@ SGLTex CCairoTexCache::getTrafficLight(int kind, bool focused, bool hovered, int
 
     SGLTex tex = uploadCairo(surf);
     cairo_surface_destroy(surf);
-    m_cache[key] = tex;
+    putCached(key, tex);
     return tex;
 }
 
@@ -562,7 +589,7 @@ SGLTex CCairoTexCache::getTrafficLight(int kind, bool focused, bool hovered, int
 
 SGLTex CCairoTexCache::getSolidPill(int w, int h, float radius, float r, float g, float b, float a, float borderA) {
     const std::string key = "pill:" + std::to_string(w) + "x" + std::to_string(h) + "|" + std::to_string((int)radius) + "|" + std::to_string((int)(r * 255)) + "," + std::to_string((int)(g * 255)) + "," + std::to_string((int)(b * 255)) + "," + std::to_string((int)(a * 255)) + "|" + std::to_string((int)(borderA * 255));
-    if (auto it = m_cache.find(key); it != m_cache.end()) return it->second;
+    if (SGLTex c; findCached(key, c)) return c;
 
     cairo_surface_t* surf = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, w, h);
     cairo_t* cr = cairo_create(surf);
@@ -586,18 +613,18 @@ SGLTex CCairoTexCache::getSolidPill(int w, int h, float radius, float r, float g
 
     SGLTex tex = uploadCairo(surf);
     cairo_surface_destroy(surf);
-    m_cache[key] = tex;
+    putCached(key, tex);
     return tex;
 }
 
 SGLTex CCairoTexCache::getImageBox(const std::string& path, int w, int h, float radius) {
     const std::string key = "imgbox:" + path + "|" + std::to_string(w) + "x" + std::to_string(h) + "|" + std::to_string((int)radius);
-    if (auto it = m_cache.find(key); it != m_cache.end()) return it->second;
+    if (SGLTex c; findCached(key, c)) return c;
 
     int sw = 0, sh = 0;
     std::vector<uint8_t> rgba;
     if (!decodeImagePremul(path, sw, sh, rgba) || w <= 0 || h <= 0) {
-        m_cache[key] = {};
+        putCached(key, {});
         return {};
     }
     rgba = scalePremulRgba(rgba.data(), sw, sh, w, h);
@@ -634,18 +661,18 @@ SGLTex CCairoTexCache::getImageBox(const std::string& path, int w, int h, float 
 
     SGLTex tex = uploadCairo(surf);
     cairo_surface_destroy(surf);
-    m_cache[key] = tex;
+    putCached(key, tex);
     return tex;
 }
 
 SGLTex CCairoTexCache::getImageBoxCover(const std::string& path, int w, int h) {
     const std::string key = "imgcov:" + path + "|" + std::to_string(w) + "x" + std::to_string(h);
-    if (auto it = m_cache.find(key); it != m_cache.end()) return it->second;
+    if (SGLTex c; findCached(key, c)) return c;
 
     int sw = 0, sh = 0;
     std::vector<uint8_t> rgba;
     if (!decodeImagePremul(path, sw, sh, rgba) || w <= 0 || h <= 0 || sw <= 0 || sh <= 0) {
-        m_cache[key] = {};
+        putCached(key, {});
         return {};
     }
 
@@ -664,7 +691,7 @@ SGLTex CCairoTexCache::getImageBoxCover(const std::string& path, int w, int h) {
     }
 
     SGLTex tex = uploadRgba(cropped.data(), w, h);
-    m_cache[key] = tex;
+    putCached(key, tex);
     return tex;
 }
 
@@ -743,13 +770,13 @@ void CCairoTexCache::flushPreloaded() {
     }
     for (const auto& p : pending) {
         if (m_cache.find(p.key) != m_cache.end()) continue;
-        m_cache[p.key] = uploadRgba(p.rgba.data(), p.w, p.h);
+        putCached(p.key, uploadRgba(p.rgba.data(), p.w, p.h));
     }
 }
 
 SGLTex CCairoTexCache::getPowerIcon(int kind, int size) {
     const std::string key = "pwr:" + std::to_string(kind) + "|" + std::to_string(size);
-    if (auto it = m_cache.find(key); it != m_cache.end()) return it->second;
+    if (SGLTex c; findCached(key, c)) return c;
 
     cairo_surface_t* surf = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, size, size);
     cairo_t* cr = cairo_create(surf);
@@ -796,13 +823,13 @@ SGLTex CCairoTexCache::getPowerIcon(int kind, int size) {
     cairo_destroy(cr);
     SGLTex tex = uploadCairo(surf);
     cairo_surface_destroy(surf);
-    m_cache[key] = tex;
+    putCached(key, tex);
     return tex;
 }
 
 SGLTex CCairoTexCache::getRecordIcon(int size) {
     const std::string key = "recico:" + std::to_string(size);
-    if (auto it = m_cache.find(key); it != m_cache.end()) return it->second;
+    if (SGLTex c; findCached(key, c)) return c;
 
     cairo_surface_t* surf = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, size, size);
     cairo_t* cr = cairo_create(surf);
@@ -817,13 +844,13 @@ SGLTex CCairoTexCache::getRecordIcon(int size) {
 
     SGLTex tex = uploadCairo(surf);
     cairo_surface_destroy(surf);
-    m_cache[key] = tex;
+    putCached(key, tex);
     return tex;
 }
 
 SGLTex CCairoTexCache::getCaptureToolIcon(int kind, int size) {
     const std::string key = "ctool:" + std::to_string(kind) + "|" + std::to_string(size);
-    if (auto it = m_cache.find(key); it != m_cache.end()) return it->second;
+    if (SGLTex c; findCached(key, c)) return c;
 
     cairo_surface_t* surf = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, size, size);
     cairo_t* cr = cairo_create(surf);
@@ -963,7 +990,7 @@ SGLTex CCairoTexCache::getCaptureToolIcon(int kind, int size) {
     cairo_destroy(cr);
     SGLTex tex = uploadCairo(surf);
     cairo_surface_destroy(surf);
-    m_cache[key] = tex;
+    putCached(key, tex);
     return tex;
 }
 
@@ -978,7 +1005,7 @@ SGLTex CCairoTexCache::getSoftShadowPill(int w, int h, float radius, float sigma
                             std::to_string(static_cast<int>(std::round(radius * 10.0f))) + "|" +
                             std::to_string(static_cast<int>(std::round(sigma * 10.0f))) + "|" +
                             std::to_string(pad);
-    if (auto it = m_cache.find(key); it != m_cache.end()) return it->second;
+    if (SGLTex c; findCached(key, c)) return c;
 
     const int tw = w + 2 * pad;
     const int th = h + 2 * pad;
@@ -1011,7 +1038,7 @@ SGLTex CCairoTexCache::getSoftShadowPill(int w, int h, float radius, float sigma
     }
 
     SGLTex tex = uploadRgba(rgba.data(), tw, th);
-    m_cache[key] = tex;
+    putCached(key, tex);
     return tex;
 }
 
@@ -1021,7 +1048,7 @@ SGLTex CCairoTexCache::getTrafficLightBlurred(int kind, bool focused, bool hover
     blurStep = std::clamp(blurStep, 0, 4);
     const std::string key = "tlb:" + std::to_string(kind) + "|" + (focused ? "f" : "u") + "|" +
                             (hovered ? "h" : "n") + "|" + std::to_string(size) + "|" + std::to_string(blurStep);
-    if (auto it = m_cache.find(key); it != m_cache.end()) return it->second;
+    if (SGLTex c; findCached(key, c)) return c;
 
     const int pad = std::max(8, size / 3);
     const int tw = size + 2 * pad;
@@ -1143,7 +1170,7 @@ SGLTex CCairoTexCache::getTrafficLightBlurred(int kind, bool focused, bool hover
     }
 
     SGLTex tex = uploadRgba(rgba.data(), tw, tw);
-    m_cache[key] = tex;
+    putCached(key, tex);
     return tex;
 }
 
@@ -1521,7 +1548,7 @@ SGLTex CCairoTexCache::getCCGlyph(int kind, int size, float r, float g, float b,
     const std::string key = "ccg:" + std::to_string(kind) + "|" + std::to_string(size) + "|" +
                             std::to_string((int)(r * 255)) + "," + std::to_string((int)(g * 255)) + "," +
                             std::to_string((int)(b * 255)) + "," + std::to_string((int)(a * 255));
-    if (auto it = m_cache.find(key); it != m_cache.end()) return it->second;
+    if (SGLTex c; findCached(key, c)) return c;
 
     cairo_surface_t* surf = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, size, size);
     cairo_t* cr = cairo_create(surf);
@@ -1531,8 +1558,7 @@ SGLTex CCairoTexCache::getCCGlyph(int kind, int size, float r, float g, float b,
 
     SGLTex tex = uploadCairo(surf);
     cairo_surface_destroy(surf);
-    if (m_cache.size() > 2000) clear();
-    m_cache[key] = tex;
+    putCached(key, tex);
     return tex;
 }
 
@@ -1546,7 +1572,7 @@ SGLTex CCairoTexCache::getWeatherIcon(int wmoCode, bool isDay, int size) {
     else bucket = 5;
 
     const std::string key = "wico:" + std::to_string(bucket) + "|" + (isDay ? "d" : "n") + "|" + std::to_string(size);
-    if (auto it = m_cache.find(key); it != m_cache.end()) return it->second;
+    if (SGLTex c; findCached(key, c)) return c;
 
     cairo_surface_t* surf = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, size, size);
     cairo_t* cr = cairo_create(surf);
@@ -1627,15 +1653,14 @@ SGLTex CCairoTexCache::getWeatherIcon(int wmoCode, bool isDay, int size) {
     cairo_destroy(cr);
     SGLTex tex = uploadCairo(surf);
     cairo_surface_destroy(surf);
-    if (m_cache.size() > 2000) clear();
-    m_cache[key] = tex;
+    putCached(key, tex);
     return tex;
 }
 
 SGLTex CCairoTexCache::getClockTickRing(int w, int h, float radius, int activeSec, bool dark) {
     activeSec = ((activeSec % 60) + 60) % 60;
     const std::string key = "clkring:" + std::to_string(w) + "x" + std::to_string(h) + "|" + std::to_string(activeSec) + "|" + (dark ? "d" : "l");
-    if (auto it = m_cache.find(key); it != m_cache.end()) return it->second;
+    if (SGLTex c; findCached(key, c)) return c;
 
     cairo_surface_t* surf = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, w, h);
     cairo_t* cr = cairo_create(surf);
@@ -1666,8 +1691,7 @@ SGLTex CCairoTexCache::getClockTickRing(int w, int h, float radius, int activeSe
 
     SGLTex tex = uploadCairo(surf);
     cairo_surface_destroy(surf);
-    if (m_cache.size() > 2000) clear();
-    m_cache[key] = tex;
+    putCached(key, tex);
     return tex;
 }
 
@@ -1676,7 +1700,7 @@ SGLTex CCairoTexCache::getGradientCard(int w, int h, float radius, float r0, flo
                             std::to_string((int)(r0 * 255)) + "," + std::to_string((int)(g0 * 255)) + "," + std::to_string((int)(b0 * 255)) + "|" +
                             std::to_string((int)(r1 * 255)) + "," + std::to_string((int)(g1 * 255)) + "," + std::to_string((int)(b1 * 255)) + "|" +
                             std::to_string((int)(a * 255));
-    if (auto it = m_cache.find(key); it != m_cache.end()) return it->second;
+    if (SGLTex c; findCached(key, c)) return c;
 
     cairo_surface_t* surf = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, w, h);
     cairo_t* cr = cairo_create(surf);
@@ -1705,15 +1729,14 @@ SGLTex CCairoTexCache::getGradientCard(int w, int h, float radius, float r0, flo
 
     SGLTex tex = uploadCairo(surf);
     cairo_surface_destroy(surf);
-    if (m_cache.size() > 2000) clear();
-    m_cache[key] = tex;
+    putCached(key, tex);
     return tex;
 }
 
 SGLTex CCairoTexCache::getSquircleIcon(int glyphKind, int size, float r1, float g1, float b1, float r2, float g2, float b2) {
     const std::string key = "sqico:" + std::to_string(glyphKind) + "|" + std::to_string(size) + "|" +
                             std::to_string((int)(r1 * 255)) + "," + std::to_string((int)(g1 * 255)) + "," + std::to_string((int)(b1 * 255));
-    if (auto it = m_cache.find(key); it != m_cache.end()) return it->second;
+    if (SGLTex c; findCached(key, c)) return c;
 
     cairo_surface_t* surf = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, size, size);
     cairo_t* cr = cairo_create(surf);
@@ -1741,8 +1764,7 @@ SGLTex CCairoTexCache::getSquircleIcon(int glyphKind, int size, float r1, float 
 
     SGLTex tex = uploadCairo(surf);
     cairo_surface_destroy(surf);
-    if (m_cache.size() > 2000) clear();
-    m_cache[key] = tex;
+    putCached(key, tex);
     return tex;
 }
 

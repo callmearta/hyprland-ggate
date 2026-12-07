@@ -33,6 +33,7 @@ class CCaptureOverlay {
     void onFreezeCaptured(GLuint frozenTex, int fbW, int fbH);
     void onColorPixelsCaptured(std::vector<uint8_t>&& rgba);
     void processPendingCrop(CLiquidGlassEngine& engine);
+    void clearFrozenTex() { m_frozenTex = 0; }
     void tick(float dt);
     void draw(const SShellConfig& cfg, const SSystemSnapshot& snap, int fbW, int fbH, float scale);
 

@@ -2,6 +2,7 @@
 
 #include <GLES3/gl32.h>
 #include <array>
+#include <chrono>
 #include <cstdint>
 #include <string>
 #include <unordered_map>
@@ -42,11 +43,14 @@ class CLiquidGlassEngine {
 
     // Captures current bound framebuffer into m_snapTex with mipmaps.
     bool captureBackdrop(GLuint curFB, int fbW, int fbH, bool withLuma = true);
+    bool captureBackdropRegion(GLuint curFB, int fbW, int fbH, int rx, int ry, int rw, int rh);
 
     // Captures current bound framebuffer into dedicated m_frozenTex (and optional CPU RGBA8 buffer).
     bool captureFrozenFrame(GLuint curFB, int fbW, int fbH, std::vector<uint8_t>* outRgba = nullptr);
     bool readFrozenRegion(int x, int y, int w, int h, std::vector<uint8_t>& outRgba);
     GLuint frozenTex() const { return m_frozenTex; }
+    bool hasFrozenFrame() const { return m_frozenTex != 0; }
+    void releaseFrozenFrame();
 
     // Captures downsampled 64x36 luminance grid from srcFB via double-buffered PBO.
     void captureLuma(GLuint srcFB, int fbW, int fbH);
@@ -92,6 +96,13 @@ class CLiquidGlassEngine {
     int m_snapW = 0;
     int m_snapH = 0;
 
+    GLuint m_regFB = 0;
+    GLuint m_regTex = 0;
+    int m_regTexW = 0;
+    int m_regTexH = 0;
+    bool m_useRegionSnap = false;
+    int m_regX = 0, m_regY = 0, m_regW = 0, m_regH = 0;
+
     GLuint m_frozenFB = 0;
     GLuint m_frozenTex = 0;
     int m_frozenW = 0;
@@ -129,6 +140,7 @@ class CLiquidGlassEngine {
     bool m_lumaPboPrimed = false;
     bool m_lumaValid = false;
     uint8_t m_lumaGrid[kLumaW * kLumaH] = {};
+    std::chrono::steady_clock::time_point m_lastLumaTime{};
 
     struct SAdaptiveEntry {
         float cur = 0.0f;
