@@ -63,7 +63,9 @@ fi
 # 3. Build plugin
 BUILD_DIR="$SRC_DIR/build"
 info "Building libgoldengate.so..."
-cmake -B "$BUILD_DIR" -S "$SRC_DIR" -DCMAKE_BUILD_TYPE=Release >/dev/null
+gen_args=()
+command -v ninja >/dev/null 2>&1 && gen_args=(-G Ninja)
+cmake --fresh "${gen_args[@]}" -B "$BUILD_DIR" -S "$SRC_DIR" -DCMAKE_BUILD_TYPE=Release >/dev/null
 cmake --build "$BUILD_DIR" -j"$(nproc)"
 [ -f "$BUILD_DIR/libgoldengate.so" ] || die "Build failed: libgoldengate.so not produced"
 ok "Built libgoldengate.so"

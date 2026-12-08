@@ -62,6 +62,10 @@ target_include_directories(goldengate PRIVATE
     ${CMAKE_CURRENT_BINARY_DIR}
 )
 
+target_compile_options(goldengate PRIVATE
+    $<$<CXX_COMPILER_ID:GNU>:-fno-gnu-unique>
+)
+
 target_link_libraries(goldengate PRIVATE
     rt
     pthread
