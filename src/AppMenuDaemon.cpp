@@ -1,8 +1,5 @@
 #include "AppMenuDaemon.hpp"
-
-#include <hyprland/src/desktop/state/FocusState.hpp>
-#include <hyprland/src/managers/eventLoop/EventLoopManager.hpp>
-#include <hyprland/src/render/Renderer.hpp>
+#include "MainLoopDispatch.hpp"
 #include <systemd/sd-bus.h>
 #include <algorithm>
 #include <cctype>
@@ -560,15 +557,7 @@ void CAppMenuDaemon::activateEntry(const SAppMenuEntry& entry) {
 }
 
 void CAppMenuDaemon::notifyUI() {
-    if (g_pEventLoopManager) {
-        g_pEventLoopManager->doLater([]() {
-            if (Desktop::focusState() && g_pHyprRenderer) {
-                if (auto m = Desktop::focusState()->monitor()) {
-                    g_pHyprRenderer->damageMonitor(m);
-                }
-            }
-        });
-    }
+    postDamageMonitor();
 }
 
 void CAppMenuDaemon::refreshFocusedLocked(void* busPtr) {

@@ -1,9 +1,6 @@
 #include "NotifDaemon.hpp"
 #include "SystemState.hpp"
-
-#include <hyprland/src/desktop/state/FocusState.hpp>
-#include <hyprland/src/managers/eventLoop/EventLoopManager.hpp>
-#include <hyprland/src/render/Renderer.hpp>
+#include "MainLoopDispatch.hpp"
 #include <systemd/sd-bus.h>
 #include <algorithm>
 #include <ctime>
@@ -188,11 +185,7 @@ uint32_t CNotifDaemon::onNotify(const std::string& appName, uint32_t replacesId,
         CSystemState::spawnDetached("pw-play \"${HOME}/.local/share/hyprland-ggate/sounds/notify.wav\" 2>/dev/null || pw-play /usr/share/sounds/freedesktop/stereo/message.oga 2>/dev/null");
     }
 
-    if (g_pEventLoopManager) {
-        g_pEventLoopManager->doLater([]() {
-            if (auto m = Desktop::focusState()->monitor()) g_pHyprRenderer->damageMonitor(m);
-        });
-    }
+    postDamageMonitor();
     return outId;
 }
 

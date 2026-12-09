@@ -5,7 +5,7 @@
 #include <hyprland/src/Compositor.hpp>
 #include <hyprland/src/desktop/state/FocusState.hpp>
 #include <hyprland/src/managers/SeatManager.hpp>
-#include <hyprland/src/managers/eventLoop/EventLoopManager.hpp>
+#include "MainLoopDispatch.hpp"
 #include <hyprland/src/managers/input/InputManager.hpp>
 #include <hyprland/src/render/Renderer.hpp>
 #include <security/pam_appl.h>
@@ -162,8 +162,7 @@ void CLockScreen::submitPassword() {
         explicit_bzero(pw.data(), pw.size());
         pw.clear();
 
-        if (g_pEventLoopManager) {
-            g_pEventLoopManager->doLater([this, ok]() {
+        if (!postToMainLoop([this, ok]() {
                 m_authBusy.store(false);
                 if (ok) {
                     unlock();
@@ -178,8 +177,7 @@ void CLockScreen::submitPassword() {
                     m_shakeT = 0.45f;
                     if (auto m = Desktop::focusState()->monitor(); m && g_pHyprRenderer) g_pHyprRenderer->damageMonitor(m);
                 }
-            });
-        } else {
+            })) {
             m_authBusy.store(false);
         }
     }).detach();

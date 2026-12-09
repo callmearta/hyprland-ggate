@@ -21,6 +21,7 @@ extern "C" {
 #include "ShellOverlay.hpp"
 #include "WindowDeco.hpp"
 #include "CursorShm.hpp"
+#include "MainLoopDispatch.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -355,6 +356,7 @@ APICALL EXPORT PLUGIN_DESCRIPTION_INFO PLUGIN_INIT(HANDLE handle) {
     }
 
     g_pluginStartTime = std::chrono::steady_clock::now();
+    initMainLoopDispatch();
     g_sysState.start();
     g_shellOverlay.init();
     cursorShmInit();
@@ -650,6 +652,7 @@ APICALL EXPORT void PLUGIN_EXIT() {
     HyprlandAPI::removeDispatcher(PHANDLE, "goldengate:brightness");
     HyprlandAPI::removeDispatcher(PHANDLE, "goldengate:osd");
 
+    shutdownMainLoopDispatch();
     cursorShmDestroy();
     g_shellOverlay.destroy();
     g_texCache.clear();

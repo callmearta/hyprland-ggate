@@ -1,6 +1,7 @@
 #include "SettingsPanel.hpp"
 #include "CairoTex.hpp"
 #include "LiquidGlassEngine.hpp"
+#include "MainLoopDispatch.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -921,7 +922,10 @@ bool CSettingsPanel::onMouseButton(SShellConfig& cfg, const SSystemSnapshot& sna
                     fs::create_directories(dir, ec);
                     std::string dst = dir + "/" + fs::path(path).filename().string();
                     fs::copy_file(path, dst, fs::copy_options::overwrite_existing, ec);
-                    widgets.addWidget("image", 0, dst);
+                    postToMainLoop([&widgets, dst]() {
+                        widgets.addWidget("image", 0, dst);
+                    });
+                    postDamageMonitor();
                 }).detach();
             }
             else if (h.idx == 259) { widgets.resetDefaults(); }
@@ -950,9 +954,11 @@ bool CSettingsPanel::onMouseButton(SShellConfig& cfg, const SSystemSnapshot& sna
                     if (fgets(buf, sizeof(buf), p)) city = buf;
                     pclose(p);
                     while (!city.empty() && (city.back() == '\n' || city.back() == '\r')) city.pop_back();
-                    cfg.weatherCustomCity = city;
-                    cfg.save();
-                    g_sysState.setWeatherCity(city);
+                    postToMainLoop([&cfg, city]() {
+                        cfg.weatherCustomCity = city;
+                        cfg.save();
+                        g_sysState.setWeatherCity(city);
+                    });
                 }).detach();
             }
             else if (h.idx >= 400) {

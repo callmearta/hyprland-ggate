@@ -118,7 +118,7 @@ cp -f "$SRC_DIR/config/hyprland-ggate.lua" "$HYPR_DIR/config/hyprland-ggate.lua"
 
 mkdir -p "$HOME/.config/environment.d"
 cat > "$HOME/.config/environment.d/zz-goldengate-perf.conf" << 'EOF'
-GSK_RENDERER=gl
+GSK_RENDERER=ngl
 __EGL_VENDOR_LIBRARY_FILENAMES=/usr/share/glvnd/egl_vendor.d/10_nvidia.json
 VK_DRIVER_FILES=/usr/share/vulkan/icd.d/nvidia_icd.json
 ELECTRON_OZONE_PLATFORM_HINT=auto
@@ -130,7 +130,6 @@ MOZ_ENABLE_WAYLAND=1
 GTK_USE_PORTAL=0
 NO_AT_BRIDGE=1
 GTK_A11Y=none
-GTK_MODULES=
 UBUNTU_MENUPROXY=0
 __GL_SYNC_DISPLAY_DEVICE=DP-1
 __GL_SHADER_DISK_CACHE=1

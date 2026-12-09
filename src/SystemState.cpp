@@ -3,9 +3,7 @@
 
 CSystemState g_sysState;
 #include <hyprland/src/plugins/PluginAPI.hpp>
-#include <hyprland/src/desktop/state/FocusState.hpp>
-#include <hyprland/src/managers/eventLoop/EventLoopManager.hpp>
-#include <hyprland/src/render/Renderer.hpp>
+#include "MainLoopDispatch.hpp"
 #include <algorithm>
 #include <cctype>
 #include <chrono>
@@ -82,6 +80,8 @@ std::string CSystemState::iconPath(const std::string& rel) {
     return homeDir() + "/.local/share/goldengate/assets/icones/" + rel;
 }
 
+#include <condition_variable>
+#include <deque>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -98,9 +98,8 @@ void closeInheritedFds() {
         for (int fd = 3; fd < 1024; ++fd) close(fd);
     }
 }
-} // namespace
 
-void CSystemState::spawnDetached(const std::string& cmd) {
+void runDetachedNow(const std::string& cmd) {
     if (cmd.empty()) return;
 
     std::vector<std::string> args;
@@ -136,6 +135,57 @@ void CSystemState::spawnDetached(const std::string& cmd) {
     } else if (p1 > 0) {
         waitpid(p1, nullptr, 0);
     }
+}
+
+std::mutex g_spawnMtx;
+std::condition_variable g_spawnCv;
+std::deque<std::string> g_spawnQueue;
+bool g_spawnRunning = false;
+std::thread g_spawnThread;
+
+void startSpawnWorker() {
+    std::lock_guard<std::mutex> lk(g_spawnMtx);
+    if (g_spawnRunning) return;
+    g_spawnRunning = true;
+    g_spawnThread = std::thread([]() {
+        for (;;) {
+            std::string cmd;
+            {
+                std::unique_lock<std::mutex> lk(g_spawnMtx);
+                g_spawnCv.wait(lk, []() { return !g_spawnQueue.empty() || !g_spawnRunning; });
+                if (g_spawnQueue.empty() && !g_spawnRunning) break;
+                cmd = std::move(g_spawnQueue.front());
+                g_spawnQueue.pop_front();
+            }
+            runDetachedNow(cmd);
+        }
+    });
+}
+
+void stopSpawnWorker() {
+    std::thread toJoin;
+    {
+        std::lock_guard<std::mutex> lk(g_spawnMtx);
+        if (!g_spawnRunning) return;
+        g_spawnRunning = false;
+        toJoin = std::move(g_spawnThread);
+    }
+    g_spawnCv.notify_all();
+    if (toJoin.joinable()) toJoin.join();
+}
+} // namespace
+
+void CSystemState::spawnDetached(const std::string& cmd) {
+    if (cmd.empty()) return;
+    {
+        std::lock_guard<std::mutex> lk(g_spawnMtx);
+        if (g_spawnRunning) {
+            g_spawnQueue.push_back(cmd);
+            g_spawnCv.notify_one();
+            return;
+        }
+    }
+    runDetachedNow(cmd);
 }
 
 void CSystemState::hyprDispatch(const std::string& dispatcher, const std::string& arg) {
@@ -255,6 +305,7 @@ void CSystemState::initFastSnapshot() {
 
 void CSystemState::start() {
     if (m_running.exchange(true)) return;
+    startSpawnWorker();
     initFastSnapshot();
     m_worker = std::thread(&CSystemState::pollLoop, this);
     m_audioMonThread = std::thread(&CSystemState::audioMonitorLoop, this);
@@ -279,6 +330,7 @@ void CSystemState::stop() {
     }
     if (m_worker.joinable()) m_worker.join();
     if (m_audioMonThread.joinable()) m_audioMonThread.join();
+    stopSpawnWorker();
 }
 
 SSystemSnapshot CSystemState::snapshot() {
@@ -413,11 +465,7 @@ void CSystemState::setDefaultSink(const std::string& name) {
     std::thread([this, esc]() {
         runCmd(("pactl set-default-sink '" + esc + "' 2>/dev/null; for i in $(pactl list short sink-inputs 2>/dev/null | awk '{print $1}'); do pactl move-sink-input \"$i\" '" + esc + "' 2>/dev/null; done").c_str());
         triggerPoll();
-        if (m_running.load() && g_pEventLoopManager) {
-            g_pEventLoopManager->doLater([]() {
-                if (auto m = Desktop::focusState()->monitor()) g_pHyprRenderer->damageMonitor(m);
-            });
-        }
+        if (m_running.load()) postDamageMonitor();
     }).detach();
 }
 
@@ -433,11 +481,7 @@ void CSystemState::setDefaultSource(const std::string& name) {
     std::thread([this, esc]() {
         runCmd(("pactl set-default-source '" + esc + "' 2>/dev/null").c_str());
         triggerPoll();
-        if (m_running.load() && g_pEventLoopManager) {
-            g_pEventLoopManager->doLater([]() {
-                if (auto m = Desktop::focusState()->monitor()) g_pHyprRenderer->damageMonitor(m);
-            });
-        }
+        if (m_running.load()) postDamageMonitor();
     }).detach();
 }
 
@@ -461,8 +505,8 @@ void CSystemState::checkBrightnessNow(bool emitOsd) {
     if (emitOsd && changed && m_baselineReady.load()) {
         OsdCallback cb;
         { std::lock_guard<std::mutex> lk(m_osdCbMtx); cb = m_osdCb; }
-        if (cb && m_running.load() && g_pEventLoopManager) {
-            g_pEventLoopManager->doLater([cb, pct]() {
+        if (cb && m_running.load()) {
+            postToMainLoop([cb, pct]() {
                 cb(EOsdEvent::Brightness, pct, false);
             });
         }
@@ -999,8 +1043,8 @@ void CSystemState::pollOnce(bool includeSlow) {
             if (m_baselineReady.load() && briPct != prevBri) {
                 OsdCallback cb;
                 { std::lock_guard<std::mutex> lk(m_osdCbMtx); cb = m_osdCb; }
-                if (cb && m_running.load() && g_pEventLoopManager) {
-                    g_pEventLoopManager->doLater([cb, briPct]() {
+                if (cb && m_running.load()) {
+                    postToMainLoop([cb, briPct]() {
                         cb(EOsdEvent::Brightness, briPct, false);
                     });
                 }
@@ -1135,8 +1179,15 @@ void CSystemState::pollOnce(bool includeSlow) {
 
             // Async lyrics fetch (lrclib.net)
             std::string lKey = next.mediaArtist + "|" + next.mediaTitle;
-            if (lKey != m_lastLyricsKey) {
-                m_lastLyricsKey = lKey;
+            bool lyricsChanged = false;
+            {
+                std::lock_guard<std::mutex> lk(m_mtx);
+                if (lKey != m_lastLyricsKey) {
+                    m_lastLyricsKey = lKey;
+                    lyricsChanged = true;
+                }
+            }
+            if (lyricsChanged) {
                 next.mediaLyrics.clear();
                 next.mediaLyricsSynced = false;
                 if (!next.mediaTitle.empty() && !next.mediaArtist.empty()) {
@@ -1186,11 +1237,13 @@ void CSystemState::pollOnce(bool includeSlow) {
                                     std::string ts = line.substr(1, rb - 1);
                                     auto col = ts.find(':');
                                     if (col != std::string::npos) {
-                                        float mm = std::stof(ts.substr(0, col));
-                                        float sec = std::stof(ts.substr(col + 1));
-                                        std::string txt = line.substr(rb + 1);
-                                        while (!txt.empty() && txt.front() == ' ') txt.erase(txt.begin());
-                                        if (!txt.empty()) lines.push_back({mm * 60.0f + sec, txt});
+                                        try {
+                                            float mm = std::stof(ts.substr(0, col));
+                                            float sec = std::stof(ts.substr(col + 1));
+                                            std::string txt = line.substr(rb + 1);
+                                            while (!txt.empty() && txt.front() == ' ') txt.erase(txt.begin());
+                                            if (!txt.empty()) lines.push_back({mm * 60.0f + sec, txt});
+                                        } catch (...) {}
                                     }
                                 }
                             } else if (!isSynced && !line.empty()) {
@@ -1330,8 +1383,8 @@ void CSystemState::audioMonitorLoop() {
                 if (diff) {
                     OsdCallback cb;
                     { std::lock_guard<std::mutex> lk(m_osdCbMtx); cb = m_osdCb; }
-                    if (cb && m_running.load() && g_pEventLoopManager) {
-                        g_pEventLoopManager->doLater([cb, pct, muted]() {
+                    if (cb && m_running.load()) {
+                        postToMainLoop([cb, pct, muted]() {
                             cb(EOsdEvent::Volume, pct, muted);
                         });
                     }
@@ -1353,8 +1406,8 @@ void CSystemState::audioMonitorLoop() {
                 if (diff) {
                     OsdCallback cb;
                     { std::lock_guard<std::mutex> lk(m_osdCbMtx); cb = m_osdCb; }
-                    if (cb && m_running.load() && g_pEventLoopManager) {
-                        g_pEventLoopManager->doLater([cb, muted]() {
+                    if (cb && m_running.load()) {
+                        postToMainLoop([cb, muted]() {
                             cb(EOsdEvent::Mic, 0, muted);
                         });
                     }

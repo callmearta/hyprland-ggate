@@ -73,10 +73,14 @@ static SGLTex loadAppIcon(const std::string& path, int size) {
 void CShellOverlay::init() {
     setenv("ELECTRON_OZONE_PLATFORM_HINT", "auto", 1);
     setenv("QT_QPA_PLATFORM", "wayland;xcb", 1);
-    setenv("GDK_BACKEND", "wayland,x11", 1);
+    unsetenv("GDK_BACKEND");
+    setenv("GSK_RENDERER", "ngl", 0);
     setenv("NO_AT_BRIDGE", "1", 1);
     setenv("GTK_A11Y", "none", 1);
     setenv("GTK_USE_PORTAL", "0", 1);
+    setenv("__GL_SHADER_DISK_CACHE", "1", 0);
+    setenv("__GL_SHADER_DISK_CACHE_SKIP_CLEANUP", "1", 0);
+    setenv("__GL_SHADER_DISK_CACHE_SIZE", "2147483648", 0);
     setenv("__GL_THREADED_OPTIMIZATIONS", "1", 1);
     unsetenv("GTK_MODULES");
 
