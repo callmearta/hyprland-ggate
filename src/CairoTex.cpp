@@ -9,6 +9,7 @@ CCairoTexCache g_texCache;
 #include <algorithm>
 #include <cctype>
 #include <cmath>
+#include <csetjmp>
 #include <cstdio>
 #include <cstring>
 #include <thread>
@@ -127,13 +128,43 @@ bool decodePngPremul(const std::string& path, int& outW, int& outH, std::vector<
     return true;
 }
 
+struct JpegErrorMgr {
+    jpeg_error_mgr pub{};
+    jmp_buf setjmpBuf{};
+};
+
+void jpegErrorExit(j_common_ptr cinfo) {
+    auto* err = reinterpret_cast<JpegErrorMgr*>(cinfo->err);
+    longjmp(err->setjmpBuf, 1);
+}
+
+void jpegOutputMessage(j_common_ptr) {}
+
 bool decodeJpegPremul(const std::string& path, int& outW, int& outH, std::vector<uint8_t>& outRgba) {
     FILE* fp = std::fopen(path.c_str(), "rb");
     if (!fp) return false;
 
+    uint8_t sig[2] = {};
+    if (std::fread(sig, 1, 2, fp) != 2 || sig[0] != 0xFF || sig[1] != 0xD8) {
+        std::fclose(fp);
+        return false;
+    }
+    std::rewind(fp);
+
     struct jpeg_decompress_struct cinfo{};
-    struct jpeg_error_mgr jerr{};
-    cinfo.err = jpeg_std_error(&jerr);
+    JpegErrorMgr jerr{};
+    cinfo.err = jpeg_std_error(&jerr.pub);
+    jerr.pub.error_exit = jpegErrorExit;
+    jerr.pub.output_message = jpegOutputMessage;
+    if (setjmp(jerr.setjmpBuf)) {
+        jpeg_destroy_decompress(&cinfo);
+        std::fclose(fp);
+        outW = 0;
+        outH = 0;
+        outRgba.clear();
+        return false;
+    }
+
     jpeg_create_decompress(&cinfo);
     jpeg_stdio_src(&cinfo, fp);
     if (jpeg_read_header(&cinfo, TRUE) != JPEG_HEADER_OK) {
@@ -146,24 +177,25 @@ bool decodeJpegPremul(const std::string& path, int& outW, int& outH, std::vector
 
     outW = static_cast<int>(cinfo.output_width);
     outH = static_cast<int>(cinfo.output_height);
-    if (outW <= 0 || outH <= 0) {
-        jpeg_finish_decompress(&cinfo);
+    if (outW <= 0 || outH <= 0 || cinfo.output_components != 3) {
         jpeg_destroy_decompress(&cinfo);
         std::fclose(fp);
         return false;
     }
 
     outRgba.resize(static_cast<size_t>(outW) * outH * 4);
-    std::vector<uint8_t> rowBuf(static_cast<size_t>(outW) * 3);
+    JSAMPARRAY rowBuf = (*cinfo.mem->alloc_sarray)(
+        reinterpret_cast<j_common_ptr>(&cinfo), JPOOL_IMAGE,
+        static_cast<JDIMENSION>(outW) * 3, 1);
     while (cinfo.output_scanline < cinfo.output_height) {
-        uint8_t* ptr = rowBuf.data();
-        jpeg_read_scanlines(&cinfo, &ptr, 1);
+        if (jpeg_read_scanlines(&cinfo, rowBuf, 1) != 1) break;
         int y = static_cast<int>(cinfo.output_scanline) - 1;
         uint8_t* dst = outRgba.data() + static_cast<size_t>(y) * outW * 4;
+        const uint8_t* src = rowBuf[0];
         for (int x = 0; x < outW; ++x) {
-            dst[x * 4 + 0] = rowBuf[x * 3 + 0];
-            dst[x * 4 + 1] = rowBuf[x * 3 + 1];
-            dst[x * 4 + 2] = rowBuf[x * 3 + 2];
+            dst[x * 4 + 0] = src[x * 3 + 0];
+            dst[x * 4 + 1] = src[x * 3 + 1];
+            dst[x * 4 + 2] = src[x * 3 + 2];
             dst[x * 4 + 3] = 255;
         }
     }
